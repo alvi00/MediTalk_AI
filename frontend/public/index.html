@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <!-- Character encoding -->
+    <meta charset="utf-8" />
+
+    <!-- Viewport for responsive design -->
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <!-- App identity -->
+    <title>MediTalk AI</title>
+    <meta name="description" content="MediTalk AI — simple, private symptom chat with structured summaries." />
+    <meta name="theme-color" content="#0F766E" />
+    <meta name="robots" content="noindex,nofollow" />
+
+    <!-- Icons and PWA manifest (CRA-compatible placeholders) -->
+    <link rel="icon" href="%PUBLIC_URL%/favicon.ico" />
+    <link rel="apple-touch-icon" href="%PUBLIC_URL%/logo192.png" />
+    <link rel="manifest" href="%PUBLIC_URL%/manifest.json" />
+
+    <!-- Basic security hardening via meta CSP (adjust sources if your build requires) -->
+    <!-- Prefer setting CSP via server headers; remove this meta if it conflicts with your build -->
+    <meta http-equiv="Content-Security-Policy"
+          content="
+            default-src 'self';
+            img-src 'self' data:;
+            style-src 'self' 'unsafe-inline';
+            script-src 'self';
+            connect-src 'self' http: https:;
+            base-uri 'self';
+            form-action 'self';
+            frame-ancestors 'none';
+          " />
+  </head>
+  <body>
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    <div id="root"></div>
+    <!-- The build system injects JS/CSS bundles here -->
+  </body>
+</html>

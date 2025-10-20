@@ -1,0 +1,79 @@
+# =====================
+# IDEs and editors
+# =====================
+.idea/
+.vscode/
+*.code-workspace
+
+# =====================
+# Node.js / Frontend
+# =====================
+node_modules/
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+.next/
+out/
+build/
+dist/
+next-env.d.ts
+*.tsbuildinfo
+
+# =====================
+# Python / Backend
+# =====================
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv/
+.venv/
+*.log
+
+# =====================
+# Environment & Secrets
+# =====================
+.env
+*.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+*token.json*
+*credentials.json*
+
+# =====================
+# Testing
+# =====================
+coverage/
+*.cover
+.pytest_cache/
+
+# =====================
+# Deployment
+# =====================
+.vercel
+.chainlit
+.chainlit-cache/
+
+# =====================
+# Data / Databases
+# =====================
+agenthub/agents/youtube/db
+*.sqlite
+*.db
+
+# =====================
+# Misc / System files
+# =====================
+.DS_Store
+*.pem
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+.cache/
+dump.rdb
+android-sdk/
