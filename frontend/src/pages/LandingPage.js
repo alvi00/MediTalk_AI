@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import axios from 'axios';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
@@ -21,9 +20,6 @@ import {
 import { Activity, MessageCircle, FileText, Shield } from 'lucide-react';
 import { toast } from 'sonner';
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
-const API = `${BACKEND_URL}/api`;
-
 export default function LandingPage() {
   const navigate = useNavigate();
   const [showDialog, setShowDialog] = useState(false);
@@ -34,29 +30,14 @@ export default function LandingPage() {
   });
   const [loading, setLoading] = useState(false);
 
+  // Send users to auth first, preserving intended destination
+  const goToAuthFirst = () => {
+    navigate('/auth?next=/chat-dashboard');
+  };
+
+  // Keep handler name but route to auth instead of creating a conversation here
   const handleStartConversation = async () => {
-    if (!formData.patient_name || !formData.patient_age || !formData.patient_gender) {
-      toast.error('Please fill in all fields');
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const response = await axios.post(`${API}/conversations`, {
-        patient_name: formData.patient_name,
-        patient_age: parseInt(formData.patient_age),
-        patient_gender: formData.patient_gender
-      });
-
-      const conversationId = response.data.id;
-      toast.success('Conversation started!');
-      navigate(`/chat/${conversationId}`);
-    } catch (error) {
-      console.error('Error creating conversation:', error);
-      toast.error('Failed to start conversation');
-    } finally {
-      setLoading(false);
-    }
+    goToAuthFirst();
   };
 
   return (
@@ -72,11 +53,18 @@ export default function LandingPage() {
           </div>
           <Button
             data-testid="start-conversation-btn"
-            onClick={() => setShowDialog(true)}
+            onClick={goToAuthFirst}
             className="bg-teal-600 hover:bg-teal-700 text-white px-6 py-2 rounded-full shadow-lg hover:shadow-xl transition-all duration-300"
           >
             Start Conversation
           </Button>
+            <Button
+          variant="outline"
+          onClick={() => navigate('/doctor-auth')}
+          className="px-6 py-2 rounded-full"
+        >
+          Doctor
+        </Button>
         </div>
       </header>
 
@@ -95,7 +83,7 @@ export default function LandingPage() {
           </p>
           <Button
             data-testid="hero-start-btn"
-            onClick={() => setShowDialog(true)}
+            onClick={goToAuthFirst}
             size="lg"
             className="bg-gradient-to-r from-teal-600 to-cyan-600 hover:from-teal-700 hover:to-cyan-700 text-white px-10 py-6 text-lg rounded-full shadow-2xl hover:shadow-teal-300/50 transition-all duration-300 transform hover:scale-105"
           >
@@ -144,7 +132,7 @@ export default function LandingPage() {
         </div>
       </section>
 
-      {/* Patient Info Dialog */}
+      {/* Patient Info Dialog (kept for UI; no longer posts from here) */}
       <Dialog open={showDialog} onOpenChange={setShowDialog}>
         <DialogContent data-testid="patient-info-dialog" className="sm:max-w-md">
           <DialogHeader>
@@ -193,6 +181,7 @@ export default function LandingPage() {
                 </SelectContent>
               </Select>
             </div>
+           
             <Button
               data-testid="submit-patient-info-btn"
               onClick={handleStartConversation}

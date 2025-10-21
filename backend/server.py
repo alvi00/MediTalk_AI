@@ -1,57 +1,128 @@
 # server.py
 
-from fastapi import FastAPI, APIRouter, HTTPException, Request
+import os
+import uuid
+import json
+import base64
+import logging
+import tempfile
+from io import BytesIO
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional
+from contextlib import asynccontextmanager
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Body, Depends, status
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-from dotenv import load_dotenv
-from pathlib import Path
-import os, logging, uuid, json, re, base64, tempfile
-from datetime import datetime, timezone
-from typing import List, Optional
 from pydantic import BaseModel, Field, ConfigDict
+
+# PDF generation
 from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import inch
+from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from reportlab.lib import colors
-from io import BytesIO
-from fastapi.responses import StreamingResponse
-from contextlib import asynccontextmanager
-from fastapi import Body
+
+# GenAI
 from google import genai
 
-ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+# Auth
+from passlib.context import CryptContext
+from jose import JWTError, jwt
 
-MONGO_URL = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
-DB_NAME = os.environ.get('DB_NAME', 'meditalk_db')
-GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
-GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-2.0-flash')
+# -----------------------------------------------------------------------------
+# Environment / Config
+# -----------------------------------------------------------------------------
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / ".env")
+
+MONGO_URL = os.environ.get("MONGO_URL", "mongodb://localhost:27017")
+DB_NAME = os.environ.get("DB_NAME", "meditalk_db")
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+
+SECRET_KEY = os.environ.get("SECRET_KEY", "your-secret-key-here-change-in-production")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 
 if not GEMINI_API_KEY:
-    logging.warning("No Gemini API key found. Set GEMINI_API_KEY in .env")
+    logging.warning("No GEMINI_API_KEY found; GenAI features will be disabled.")
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    mongo_client = AsyncIOMotorClient(MONGO_URL)
-    app.state.mongo_client = mongo_client
-    app.state.db = mongo_client[DB_NAME]
-    app.state.genai_client = genai.Client(api_key=GEMINI_API_KEY)
-    logging.info("Startup complete: MongoDB and Gemini client initialized.")
-    yield
+# -----------------------------------------------------------------------------
+# Auth helpers
+# -----------------------------------------------------------------------------
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+security = HTTPBearer()
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password: str) -> str:
+    return pwd_context.hash(password)
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=15))
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+async def get_current_user(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+    token = credentials.credentials
     try:
-        mongo_client.close()
-        logging.info("MongoDB client closed.")
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        name: str = payload.get("sub")
+        role: str = payload.get("role") or "patient"
+        if name is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    except JWTError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+
+    # Accept file-based doctor tokens without requiring a DB user record
+    if role == "doctor":
+        doc = await request.app.state.db.users.find_one({"name": name}, {"_id": 0}) or {}
+        doc.setdefault("name", name)
+        doc["role"] = "doctor"
+        return doc
+
+    # For non-doctor roles, require a DB user
+    user = await request.app.state.db.users.find_one({"name": name}, {"_id": 0})
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    return user
+
+def require_doctor(user: dict):
+    if user.get("role", "patient") != "doctor":
+        raise HTTPException(status_code=403, detail="Doctor access required")
+
+# Doctor auth file path (for login and loading names)
+DOCTOR_AUTH_PATH = Path(__file__).parent / "doctor_auth.json"
+
+# NEW: Helper to load doctor names from doctor_auth.json (public, no auth needed)
+def load_doctor_names() -> list[str]:
+    try:
+        if not DOCTOR_AUTH_PATH.exists():
+            logging.warning("doctor_auth.json missing; no doctors available.")
+            return []
+        entries = json.loads(DOCTOR_AUTH_PATH.read_text())
+        names = [e.get("name") for e in entries if isinstance(e, dict) and e.get("name")]
+        logging.info(f"Loaded {len(names)} doctors: {names}")
+        return names
     except Exception as e:
-        logging.warning(f"Error closing Mongo client: {e}")
-    logging.info("Shutdown complete.")
+        logging.error(f"Failed to load doctor_auth.json: {e}")
+        return []
 
-app = FastAPI(lifespan=lifespan)
-api_router = APIRouter(prefix="/api")
+# -----------------------------------------------------------------------------
+# Models
+# -----------------------------------------------------------------------------
 
-# ---------------- Models ----------------
 class Message(BaseModel):
-    role: str
+    role: str  # "user" | "assistant" | "system"
     content: str
     timestamp: str
     image_url: Optional[str] = None
@@ -62,7 +133,11 @@ class Conversation(BaseModel):
     patient_name: Optional[str] = None
     patient_age: Optional[int] = None
     patient_gender: Optional[str] = None
-    messages: List[Message] = []
+    user_name: Optional[str] = None
+    assigned_doctor: Optional[str] = None
+    status: str = "open"
+    messages: List[Message] = Field(default_factory=list)
+    analysis: Optional[dict] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -70,6 +145,7 @@ class ConversationCreate(BaseModel):
     patient_name: Optional[str] = None
     patient_age: Optional[int] = None
     patient_gender: Optional[str] = None
+    assigned_doctor: Optional[str] = None
 
 class ChatRequest(BaseModel):
     conversation_id: str
@@ -92,7 +168,40 @@ class ReportData(BaseModel):
     medicines: List[str] = []
     doctor_notes: str = ""
 
-# ---------------- Helpers ----------------
+class User(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    password_hash: str
+    gender: Optional[str] = None
+    age: Optional[int] = None
+    role: str = "patient"
+    preferred_doctor: Optional[str] = None  # NEW
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+class UserRegister(BaseModel):
+    name: str
+    password: str
+    gender: Optional[str] = None
+    age: Optional[int] = None
+    role: Optional[str] = "patient"
+    preferred_doctor: Optional[str] = None  # NEW
+
+class UserLogin(BaseModel):
+    name: str
+    password: str
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+
+class DoctorLoginRequest(BaseModel):  # For file-based doctor login
+    name: str
+    password: str
+
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+
 def normalize_analysis(analysis: dict) -> dict:
     return {
         "symptoms": analysis.get("symptoms", []),
@@ -100,160 +209,24 @@ def normalize_analysis(analysis: dict) -> dict:
         "suggested_tests": analysis.get("suggested_tests") or analysis.get("suggestedtests", []),
         "medications": analysis.get("medications", []),
         "medicines": analysis.get("medicines", []),
-        "doctor_notes": analysis.get("doctor_notes") or analysis.get("doctornotes") or analysis.get("summary", "")
+        "doctor_notes": analysis.get("doctor_notes") or analysis.get("doctornotes") or analysis.get("summary", ""),
     }
 
-# ---------------- Routes ----------------
-@api_router.get("/")
-async def root():
-    return {"message": "MediTalk AI API is running (Gemini backend)"}
-
-@api_router.post("/conversations", response_model=Conversation)
-async def create_conversation(input: ConversationCreate, request: Request):
-    conv = Conversation(
-        patient_name=input.patient_name,
-        patient_age=input.patient_age,
-        patient_gender=input.patient_gender
-    )
-    await request.app.state.db.conversations.insert_one(conv.model_dump())
-    return conv
-
-@api_router.get("/conversations/{conversation_id}", response_model=Conversation)
-async def get_conversation(conversation_id: str, request: Request):
-    conv = await request.app.state.db.conversations.find_one({"id": conversation_id}, {"_id": 0})
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    return conv
-
-@api_router.post("/chat")
-async def chat(body: ChatRequest, request: Request):
-    db = request.app.state.db
-    client = request.app.state.genai_client
-    conv = await db.conversations.find_one({"id": body.conversation_id}, {"_id": 0})
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    # Save user message
-    user_msg = Message(role="user", content=body.message, timestamp=datetime.now(timezone.utc).isoformat())
-    conv.setdefault('messages', []).append(user_msg.model_dump())
-    conv['updated_at'] = datetime.now(timezone.utc).isoformat()
-    await db.conversations.update_one(
-        {"id": body.conversation_id},
-        {"$set": {"messages": conv['messages'], "updated_at": conv['updated_at']}}
-    )
-
-    # End-of-conversation
-    end_phrases = ["generate summary", "finish talk", "done", "end conversation", "end of conversation"]
-    is_end = bool(body.end_conversation) or any(p in body.message.lower() for p in end_phrases)
-
-    if is_end:
-        conversation_text = "\n".join(
-            [f"{'Patient' if m['role']=='user' else 'AI Assistant'}: {m['content']}" for m in conv.get('messages', [])]
-        )
-        analysis_prompt = f"""
-Analyze the following patient conversation and return JSON for these fields only:
-- symptoms
-- possible_conditions
-- suggested_tests
-- medications
-- medicines
-- doctor_notes
-
-Rules:
-- Populate all fields from the conversation; do not leave possible_conditions or suggested_tests empty if symptoms are present.
-- medications: items the patient reported or non-prescriptive options mentioned.
-- medicines: common over-the-counter options for symptom relief; avoid prescription-only drugs and keep names generic.
-
-Conversation:
-{conversation_text}
-"""
-        generation_config = {
-            "response_mime_type": "application/json",
-            "response_schema": {
-                "type": "object",
-                "properties": {
-                "symptoms": {"type": "array", "items": {"type": "string"}},
-                "possible_conditions": {"type": "array", "items": {"type": "string"}},
-                "suggested_tests": {"type": "array", "items": {"type": "string"}},
-                "medications": {"type": "array", "items": {"type": "string"}},
-                "medicines": {"type": "array", "items": {"type": "string"}},
-                "doctor_notes": {"type": "string"}
-                },
-                "required": [
-                "symptoms",
-                "possible_conditions",
-                "suggested_tests",
-                "medications",
-                "medicines",
-                "doctor_notes"
-                ]
-            }
-        }
-        resp = await client.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=analysis_prompt,
-            config=generation_config
-        )
-        ai_text = getattr(resp, "text", str(resp))
-        try:
-            analysis_data = json.loads(ai_text)
-        except Exception:
-            analysis_data = {
-                "symptoms": [],
-                "possible_conditions": [],
-                "suggested_tests": [],
-                "medications": [],
-                "doctor_notes": ai_text.strip()
-            }
-        analysis_data = normalize_analysis(analysis_data)
-
-        assistant_msg = Message(
-            role="assistant",
-            content="Generated final summary and medical analysis.",
-            timestamp=datetime.now(timezone.utc).isoformat()
-        )
-        conv['messages'].append(assistant_msg.model_dump())
-        conv['updated_at'] = datetime.now(timezone.utc).isoformat()
-        await db.conversations.update_one(
-            {"id": body.conversation_id},
-            {"$set": {"messages": conv['messages'], "updated_at": conv['updated_at']}}
-        )
-        return {"success": True, "analysis": analysis_data, "should_end_conversation": True, "message": assistant_msg.model_dump()}
-
-    # Continue conversation
-    conversation_history = "\n".join(
-        [f"{'Patient' if m['role']=='user' else 'AI'}: {m['content']}" for m in conv.get('messages', [])]
-    )
-    system_message = (
-        "You are MediTalk AI, a knowledgeable and empathetic medical assistant. "
-        "Engage in the conversation naturally while asking relevant, focused medical questions "
-        "to clarify symptoms and patient history. Avoid repeating previously asked questions. "
-        "Maintain a supportive, clear, and professional tone throughout the interaction."
-    )
-    prompt = f"{system_message}\nConversation:\n{conversation_history}\nPatient: {body.message}"
-    resp = await client.aio.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-    ai_text = getattr(resp, "text", str(resp))
-    assistant_msg = Message(role="assistant", content=ai_text, timestamp=datetime.now(timezone.utc).isoformat())
-    conv['messages'].append(assistant_msg.model_dump())
-    conv['updated_at'] = datetime.now(timezone.utc).isoformat()
-    await db.conversations.update_one(
-        {"id": body.conversation_id},
-        {"$set": {"messages": conv['messages'], "updated_at": conv['updated_at']}}
-    )
-    return {"success": True, "response": ai_text, "should_end_conversation": False, "message": assistant_msg.model_dump()}
-
-@api_router.post("/analyze-conversation/{conversationid}")
-async def analyze_conversation(conversationid: str, request: Request, note: Optional[str] = Body(None)):
-    db = request.app.state.db
-    client = request.app.state.genai_client
-    conv = await db.conversations.find_one({"id": conversationid}, {"_id": 0})
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
+async def compute_analysis_from_history(client: Optional[genai.Client], gemini_model: str, messages: List[dict]) -> dict:
     conversation_text = "\n".join(
-        [f"{'Patient' if m['role']=='user' else 'AI Assistant'}: {m['content']}" for m in conv.get('messages', [])]
+        [f"{'Patient' if m.get('role')=='user' else 'AI Assistant'}: {m.get('content','')}" for m in messages]
     )
-    analysis_prompt = f"""
+    if not client:
+        return {
+            "symptoms": [],
+            "possible_conditions": [],
+            "suggested_tests": [],
+            "medications": [],
+            "medicines": [],
+            "doctor_notes": "GenAI disabled; set GEMINI_API_KEY to enable analysis.",
+        }
+
+    prompt = f"""
 Analyze the following patient conversation and return JSON for these fields only:
 - symptoms
 - possible_conditions
@@ -269,53 +242,335 @@ Rules:
 
 Conversation:
 {conversation_text}
-"""
+""".strip()
+
     generation_config = {
         "response_mime_type": "application/json",
         "response_schema": {
             "type": "object",
             "properties": {
-            "symptoms": {"type": "array", "items": {"type": "string"}},
-            "possible_conditions": {"type": "array", "items": {"type": "string"}},
-            "suggested_tests": {"type": "array", "items": {"type": "string"}},
-            "medications": {"type": "array", "items": {"type": "string"}},
-            "medicines": {"type": "array", "items": {"type": "string"}},
-            "doctor_notes": {"type": "string"}
+                "symptoms": {"type": "array", "items": {"type": "string"}},
+                "possible_conditions": {"type": "array", "items": {"type": "string"}},
+                "suggested_tests": {"type": "array", "items": {"type": "string"}},
+                "medications": {"type": "array", "items": {"type": "string"}},
+                "medicines": {"type": "array", "items": {"type": "string"}},
+                "doctor_notes": {"type": "string"},
             },
-            "required": [
-            "symptoms",
-            "possible_conditions",
-            "suggested_tests",
-            "medications",
-            "medicines",
-            "doctor_notes"
-            ]
-        }
+            "required": ["symptoms", "possible_conditions", "suggested_tests", "medications", "medicines", "doctor_notes"],
+        },
     }
-    resp = await client.aio.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=analysis_prompt,
-        config=generation_config
-    )
-    ai_text = getattr(resp, "text", str(resp))
+
     try:
-        analysis = json.loads(ai_text)
-    except Exception:
-        analysis = {
+        resp = await client.aio.models.generate_content(
+            model=gemini_model,
+            contents=prompt,
+            config=generation_config,
+        )
+        ai_text = getattr(resp, "text", str(resp))
+        try:
+            parsed = json.loads(ai_text)
+            return normalize_analysis(parsed)
+        except Exception:
+            return {
+                "symptoms": [],
+                "possible_conditions": [],
+                "suggested_tests": [],
+                "medications": [],
+                "medicines": [],
+                "doctor_notes": ai_text.strip(),
+            }
+    except Exception as e:
+        logging.error(f"GenAI analysis error: {e}")
+        return {
             "symptoms": [],
             "possible_conditions": [],
             "suggested_tests": [],
             "medications": [],
-            "doctor_notes": ai_text.strip()
+            "medicines": [],
+            "doctor_notes": f"Error generating analysis: {e}",
         }
-    analysis = normalize_analysis(analysis)
-    return {"success": True, "analysis": analysis}
 
-@api_router.post("/analyze-image")
-async def analyze_image(body: ImageAnalysisRequest, request: Request):
+# -----------------------------------------------------------------------------
+# App / Lifespan
+# -----------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    mongo_client = AsyncIOMotorClient(MONGO_URL)
+    app.state.mongo_client = mongo_client
+    app.state.db = mongo_client[DB_NAME]
+
+    try:
+        await app.state.db.users.create_index("name", unique=True)
+    except Exception as e:
+        logging.warning(f"User index create warning: {e}")
+    try:
+        await app.state.db.conversations.create_index([("user_name", 1), ("updated_at", -1)])
+        await app.state.db.conversations.create_index([("assigned_doctor", 1), ("updated_at", -1)])
+    except Exception as e:
+        logging.warning(f"Conversations index create warning: {e}")
+
+    app.state.genai_client = None
+    if GEMINI_API_KEY:
+        try:
+            app.state.genai_client = genai.Client(api_key=GEMINI_API_KEY)
+        except Exception as e:
+            logging.error(f"Gemini client init failed: {e}")
+    else:
+        logging.warning("GenAI disabled; set GEMINI_API_KEY to enable.")
+
+    logging.info("Startup complete.")
+    yield
+    try:
+        mongo_client.close()
+        logging.info("MongoDB client closed.")
+    except Exception as e:
+        logging.warning(f"Error closing Mongo client: {e}")
+
+app = FastAPI(lifespan=lifespan)
+api_router = APIRouter(prefix="/api")
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# -----------------------------------------------------------------------------
+# Health / Root
+# -----------------------------------------------------------------------------
+
+@api_router.get("/health")
+async def health():
+    return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
+
+@app.get("/")
+async def root():
+    return {"message": "MediTalk AI API is running (Gemini backend)"}
+
+# -----------------------------------------------------------------------------
+# Auth Endpoints (DB-backed for patients/optional doctors)
+# -----------------------------------------------------------------------------
+
+@api_router.post("/auth/register", response_model=Token)
+async def register(user_data: UserRegister, request: Request):
+    db = request.app.state.db
+    existing_user = await db.users.find_one({"name": user_data.name})
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Username already registered")
+
+    # Validate doctor selection if provided
+    chosen = user_data.preferred_doctor
+    if chosen:
+        allowed = load_doctor_names()
+        if chosen not in allowed:
+            raise HTTPException(status_code=400, detail="Selected doctor is not available")
+
+    role = user_data.role if user_data.role in ("patient", "doctor") else "patient"
+    user = User(
+        name=user_data.name,
+        password_hash=get_password_hash(user_data.password),
+        gender=user_data.gender,
+        age=user_data.age,
+        role=role,
+        preferred_doctor=chosen,  # NEW
+    )
+    await db.users.insert_one(user.model_dump())
+    access_token = create_access_token({"sub": user.name}, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    return {"access_token": access_token, "token_type": "bearer"}
+
+@api_router.post("/auth/login", response_model=Token)
+async def login(user_credentials: UserLogin, request: Request):
+    db = request.app.state.db
+    user = await db.users.find_one({"name": user_credentials.name}, {"_id": 0})
+    if not user or not verify_password(user_credentials.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Incorrect username or password")
+    access_token = create_access_token({"sub": user["name"]}, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    return {"access_token": access_token, "token_type": "bearer"}
+
+# File-based doctor login (separate router below)
+@api_router.get("/auth/me")
+async def me(current_user: dict = Depends(get_current_user)):
+    return {
+        "name": current_user["name"],
+        "gender": current_user.get("gender"),
+        "age": current_user.get("age"),
+        "created_at": current_user.get("created_at"),
+        "role": current_user.get("role", "patient"),
+        "preferred_doctor": current_user.get("preferred_doctor"),  # NEW
+    }
+
+# -----------------------------------------------------------------------------
+# Doctors Directory (PUBLIC: no auth required for patient signup)
+# -----------------------------------------------------------------------------
+
+@api_router.get("/doctors")  # FIX: Removed Depends(get_current_user) to make public
+async def list_doctors():
+    names = load_doctor_names()
+    return {"doctors": [{"name": n} for n in names]}
+
+# -----------------------------------------------------------------------------
+# Chat Threads (Dashboard)
+# -----------------------------------------------------------------------------
+
+@api_router.get("/chats")
+async def get_user_chats(request: Request, current_user: dict = Depends(get_current_user)):
+    db = request.app.state.db
+    chats = await db.conversations.find(
+        {"user_name": current_user["name"]}, {"_id": 0}
+    ).sort("updated_at", -1).to_list(100)
+    return {"chats": chats}
+
+@api_router.post("/chats", response_model=Conversation)
+async def create_chat(request: Request, current_user: dict = Depends(get_current_user)):
+    conv = Conversation(
+        patient_name=current_user["name"],
+        patient_age=current_user.get("age"),
+        patient_gender=current_user.get("gender"),
+        user_name=current_user["name"],
+        assigned_doctor=current_user.get("preferred_doctor") or None,  # NEW
+    )
+    await request.app.state.db.conversations.insert_one(conv.model_dump())
+    return conv
+
+# -----------------------------------------------------------------------------
+# Conversations (patient)
+# -----------------------------------------------------------------------------
+
+@api_router.post("/conversations", response_model=Conversation)
+async def create_conversation(
+    input: ConversationCreate,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    assigned = input.assigned_doctor or current_user.get("preferred_doctor") or None  # NEW
+    conv = Conversation(
+        patient_name=input.patient_name,
+        patient_age=input.patient_age,
+        patient_gender=input.patient_gender,
+        user_name=current_user["name"],
+        assigned_doctor=assigned,
+    )
+    await request.app.state.db.conversations.insert_one(conv.model_dump())
+    return conv
+
+@api_router.get("/conversations/{conversation_id}", response_model=Conversation)
+async def get_conversation(conversation_id: str, request: Request, current_user: dict = Depends(get_current_user)):
+    conv = await request.app.state.db.conversations.find_one(
+        {"id": conversation_id, "user_name": current_user["name"]}, {"_id": 0}
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conv
+
+@api_router.post("/conversations/{conversation_id}/finalize")
+async def finalize_conversation(conversation_id: str, request: Request, current_user: dict = Depends(get_current_user)):
     db = request.app.state.db
     client = request.app.state.genai_client
-    conv = await db.conversations.find_one({"id": body.conversation_id}, {"_id": 0})
+    conv = await db.conversations.find_one(
+        {"id": conversation_id, "user_name": current_user["name"]}, {"_id": 0}
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    if not conv.get("analysis"):
+        conv["analysis"] = await compute_analysis_from_history(client, GEMINI_MODEL, conv.get("messages", []))
+
+    conv["status"] = "sent_to_doctor"
+    conv["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.conversations.update_one(
+        {"id": conv["id"]},
+        {"$set": {"analysis": conv["analysis"], "status": conv["status"], "updated_at": conv["updated_at"]}},
+    )
+    return {"success": True}
+
+# -----------------------------------------------------------------------------
+# Core Chat
+# -----------------------------------------------------------------------------
+
+@api_router.post("/chat")
+async def chat(body: ChatRequest, request: Request, current_user: dict = Depends(get_current_user)):
+    db = request.app.state.db
+    client = request.app.state.genai_client
+
+    conv = await db.conversations.find_one(
+        {"id": body.conversation_id, "user_name": current_user["name"]}, {"_id": 0}
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    user_msg = Message(role="user", content=body.message, timestamp=datetime.now(timezone.utc).isoformat())
+    conv.setdefault("messages", []).append(user_msg.model_dump())
+    conv["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.conversations.update_one(
+        {"id": body.conversation_id},
+        {"$set": {"messages": conv["messages"], "updated_at": conv["updated_at"]}},
+    )
+
+    end_phrases = ["generate summary", "finish talk", "done", "end conversation", "end of conversation"]
+    is_end = bool(body.end_conversation) or any(p in body.message.lower() for p in end_phrases)
+
+    if is_end:
+        analysis = await compute_analysis_from_history(client, GEMINI_MODEL, conv.get("messages", []))
+        conv["analysis"] = analysis
+        assistant_msg = Message(
+            role="assistant",
+            content="Thanks for the conversation. Your information has been sent to your doctor.",
+            timestamp=datetime.now(timezone.utc).isoformat(),
+        )
+        conv["messages"].append(assistant_msg.model_dump())
+        conv["status"] = "sent_to_doctor"
+        conv["updated_at"] = datetime.now(timezone.utc).isoformat()
+        await db.conversations.update_one(
+            {"id": body.conversation_id},
+            {"$set": {"messages": conv["messages"], "updated_at": conv["updated_at"], "analysis": conv["analysis"], "status": conv["status"]}},
+        )
+        return {"success": True, "should_end_conversation": True, "message": assistant_msg.model_dump()}
+
+    system_message = (
+        "You are MediTalk AI, a knowledgeable and empathetic medical assistant. "
+        "Engage naturally and ask focused medical questions to clarify symptoms and history. "
+        "Avoid repeating previous questions and keep a supportive, professional tone."
+    )
+    conversation_history = "\n".join([f"{'Patient' if m['role']=='user' else 'AI'}: {m['content']}" for m in conv.get("messages", [])])
+    prompt = f"{system_message}\nConversation:\n{conversation_history}\nPatient: {body.message}"
+
+    ai_text = "GenAI disabled; set GEMINI_API_KEY to enable replies."
+    if client:
+        try:
+            resp = await client.aio.models.generate_content(model=GEMINI_MODEL, contents=prompt)
+            ai_text = getattr(resp, "text", str(resp))
+        except Exception as e:
+            ai_text = f"Error generating response: {e}"
+
+    assistant_msg = Message(role="assistant", content=ai_text, timestamp=datetime.now(timezone.utc).isoformat())
+    conv["messages"].append(assistant_msg.model_dump())
+    conv["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.conversations.update_one(
+        {"id": body.conversation_id},
+        {"$set": {"messages": conv["messages"], "updated_at": conv["updated_at"]}},
+    )
+    return {"success": True, "response": ai_text, "should_end_conversation": False, "message": assistant_msg.model_dump()}
+
+# -----------------------------------------------------------------------------
+# Analyze Image
+# -----------------------------------------------------------------------------
+
+@api_router.post("/analyze-image")
+async def analyze_image(
+    body: ImageAnalysisRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    db = request.app.state.db
+    client = request.app.state.genai_client
+
+    conv = await db.conversations.find_one(
+        {"id": body.conversation_id, "user_name": current_user["name"]}, {"_id": 0}
+    )
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -323,106 +578,250 @@ async def analyze_image(body: ImageAnalysisRequest, request: Request):
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmpf:
         tmpf.write(image_bytes)
         tmp_path = tmpf.name
-    try:
-        uploaded_file = await client.aio.files.upload(file=tmp_path)
-    finally:
+
+    uploaded_file = None
+    if client:
         try:
-            os.unlink(tmp_path)
-        except:
-            pass
+            uploaded_file = await client.aio.files.upload(file=tmp_path)
+        except Exception as e:
+            logging.error(f"Upload failed: {e}")
+    try:
+        os.unlink(tmp_path)
+    except Exception:
+        pass
 
-    prompt_text = f"Analyze medical image/report.\nUser prompt: {body.prompt}"
-    resp = await client.aio.models.generate_content(model=GEMINI_MODEL, contents=[prompt_text, uploaded_file])
-    ai_text = getattr(resp, "text", str(resp))
+    ai_text = "GenAI disabled; set GEMINI_API_KEY to enable image analysis."
+    if client and uploaded_file:
+        prompt_text = f"Analyze medical image/report.\nUser prompt: {body.prompt}"
+        try:
+            resp = await client.aio.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[prompt_text, uploaded_file],
+            )
+            ai_text = getattr(resp, "text", str(resp))
+        except Exception as e:
+            ai_text = f"Error generating analysis: {e}"
 
+    # Save messages
     preview = f"data:image/jpeg;base64,{body.image_base64[:200]}..."
-    user_msg = Message(role="user", content="[Uploaded medical image/report]", timestamp=datetime.now(timezone.utc).isoformat(), image_url=preview)
-    assistant_msg = Message(role="assistant", content=ai_text, timestamp=datetime.now(timezone.utc).isoformat())
-    conv.setdefault('messages', []).append(user_msg.model_dump())
-    conv['messages'].append(assistant_msg.model_dump())
-    conv['updated_at'] = datetime.now(timezone.utc).isoformat()
-    await db.conversations.update_one({"id": body.conversation_id}, {"$set": {"messages": conv['messages'], "updated_at": conv['updated_at']}})
+    user_msg = Message(
+        role="user",
+        content="[Uploaded medical image/report]",
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        image_url=preview,
+    )
+    assistant_msg = Message(
+        role="assistant",
+        content=ai_text,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+    )
+    conv.setdefault("messages", []).append(user_msg.model_dump())
+    conv["messages"].append(assistant_msg.model_dump())
+    conv["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.conversations.update_one(
+        {"id": body.conversation_id},
+        {"$set": {"messages": conv["messages"], "updated_at": conv["updated_at"]}},
+    )
     return {"success": True, "analysis": ai_text, "message": assistant_msg.model_dump()}
 
-@api_router.post("/generate-report")
-async def generate_report(data: ReportData):
-    buffer = BytesIO()
-    doc = SimpleDocTemplate(buffer, pagesize=letter, topMargin=0.5*inch, bottomMargin=0.5*inch)
-    story = []
-    styles = getSampleDocTemplateStyles = getSampleStyleSheet()
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle('Title', parent=styles['Heading1'], fontSize=24, textColor=colors.HexColor('#0F766E'), spaceAfter=30, alignment=1)
-    heading_style = ParagraphStyle('Heading', parent=styles['Heading2'], fontSize=14, textColor=colors.HexColor('#0F766E'), spaceAfter=12, spaceBefore=12)
+# -----------------------------------------------------------------------------
+# Analyze Conversation (doctor-only)
+# -----------------------------------------------------------------------------
 
-    story.append(Paragraph("MediTalk AI - Medical Pre-Diagnosis Report", title_style))
-    story.append(Spacer(1, 0.2*inch))
+@api_router.post("/analyze-conversation/{conversationid}")
+async def analyze_conversation(
+    conversationid: str,
+    request: Request,
+    note: Optional[str] = Body(None),
+    current_user: dict = Depends(get_current_user),
+):
+    # Doctor-only: patients should not access raw analysis directly
+    require_doctor(current_user)
+    db = request.app.state.db
+    client = request.app.state.genai_client
 
-    story.append(Paragraph("Patient Information", heading_style))
-    patient_data = [
-        ['Name:', data.patient_name],
-        ['Age:', str(data.patient_age)],
-        ['Gender:', data.patient_gender],
-        ['Date:', datetime.now(timezone.utc).strftime('%Y-%m-%d')]
-    ]
-    patient_table = Table(patient_data, colWidths=[2*inch, 4*inch])
-    patient_table.setStyle(TableStyle([
-        ('FONTNAME', (0,0),(0,-1),'Helvetica-Bold'),
-        ('FONTSIZE',(0,0),(-1,-1),11),
-        ('BOTTOMPADDING',(0,0),(-1,-1),8)
-    ]))
-    story.append(patient_table)
-    story.append(Spacer(1, 0.3*inch))
-
-    story.append(Paragraph("Reported Symptoms", heading_style))
-    for symptom in data.symptoms:
-        story.append(Paragraph(f"• {symptom}", styles['Normal']))
-    story.append(Spacer(1,0.2*inch))
-
-    story.append(Paragraph("Possible Conditions (AI Analysis)", heading_style))
-    for condition in data.possible_conditions:
-        story.append(Paragraph(f"• {condition}", styles['Normal']))
-    story.append(Spacer(1,0.2*inch))
-
-    story.append(Paragraph("Suggested Medical Tests", heading_style))
-    for test in data.suggested_tests:
-        story.append(Paragraph(f"• {test}", styles['Normal']))
-    story.append(Spacer(1,0.2*inch))
-    
-    if data.medications:
-        story.append(Paragraph("Previously Taken Medicines", heading_style))
-        for med in data.medications:
-            story.append(Paragraph(f"• {med}", styles['Normal']))
-        story.append(Spacer(1,0.2*inch))
-
-    if data.medicines:  # <-- NEW
-        story.append(Paragraph("Medicines (OTC Suggestions)", heading_style))
-        for med in data.medicines:
-            story.append(Paragraph(f"• {med}", styles['Normal']))
-        story.append(Spacer(1,0.2*inch))
-
-    story.append(Paragraph("Patient's Health Summary", heading_style))
-    story.append(Paragraph(data.doctor_notes or "[To be filled by physician]", styles['Normal']))
-    story.append(Spacer(1,0.3*inch))
-
-    disclaimer_style = ParagraphStyle('Disclaimer', parent=styles['Normal'], fontSize=9, textColor=colors.grey, italic=True)
-    story.append(Paragraph("Disclaimer: AI-generated pre-diagnosis only. Not medical advice.", disclaimer_style))
-
-    doc.build(story)
-    buffer.seek(0)
-    return StreamingResponse(
-        buffer,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=meditalk_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"}
+    conv = await db.conversations.find_one(
+        {"id": conversationid, "assigned_doctor": current_user["name"]}, {"_id": 0}
     )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    # Recompute or reuse analysis
+    analysis = conv.get("analysis") or await compute_analysis_from_history(client, GEMINI_MODEL, conv.get("messages", []))
+    conv["analysis"] = analysis
+    conv["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.conversations.update_one({"id": conv["id"]}, {"$set": {"analysis": conv["analysis"], "updated_at": conv["updated_at"]}})
+    return {"success": True, "analysis": analysis}
+
+# -----------------------------------------------------------------------------
+# Doctor Review + PDF
+# -----------------------------------------------------------------------------
+
+def build_pdf(conversation: dict, note: Optional[str] = None) -> bytes:
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=48, rightMargin=48, topMargin=48, bottomMargin=48)
+    styles = getSampleStyleSheet()
+    elements = []
+
+    title_style = styles["Heading1"]
+    para_style = styles["BodyText"]
+
+    elements.append(Paragraph("MediTalk AI Conversation Summary", title_style))
+    elements.append(Spacer(1, 12))
+
+    meta_data = [
+        ["Patient Name", conversation.get("patient_name") or "-"],
+        ["Age", str(conversation.get("patient_age") or "-")],
+        ["Gender", conversation.get("patient_gender") or "-"],
+        ["Conversation ID", conversation.get("id")],
+        ["Assigned Doctor", conversation.get("assigned_doctor") or "-"],
+        ["Status", conversation.get("status") or "-"],
+        ["Created At", conversation.get("created_at")],
+        ["Updated At", conversation.get("updated_at")],
+    ]
+    table = Table(meta_data, hAlign="LEFT", colWidths=[160, 330])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.black),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+        ("FONTNAME", (0, 0), (-1, -1), "Helvetica"),
+        ("FONTSIZE", (0, 0), (-1, -1), 10),
+        ("BACKGROUND", (0, 1), (-1, -1), colors.whitesmoke),
+    ]))
+    elements.append(table)
+    elements.append(Spacer(1, 12))
+
+    analysis = conversation.get("analysis") or {}
+    if note:
+        analysis["doctor_notes"] = note
+
+    # Analysis sections
+    def list_section(title: str, items: List[str]):
+        elements.append(Paragraph(title, styles["Heading2"]))
+        if not items:
+            elements.append(Paragraph("-", para_style))
+        else:
+            for it in items:
+                elements.append(Paragraph(f"• {it}", para_style))
+        elements.append(Spacer(1, 8))
+
+    list_section("Reported Symptoms", analysis.get("symptoms", []))
+    list_section("Possible Conditions", analysis.get("possible_conditions", []))
+    list_section("Suggested Medical Tests", analysis.get("suggested_tests", []))
+    list_section("Previously Taken Medicines", analysis.get("medications", []))
+    list_section("Medicines (OTC Suggestions)", analysis.get("medicines", []))
+
+    elements.append(Paragraph("Doctor Notes", styles["Heading2"]))
+    elements.append(Paragraph(analysis.get("doctor_notes") or "", para_style))
+
+    doc.build(elements)
+    pdf_bytes = buf.getvalue()
+    buf.close()
+    return pdf_bytes
+
+@api_router.get("/doctor/conversations")
+async def doctor_conversations(request: Request, search: Optional[str] = None, current_user: dict = Depends(get_current_user)):
+    require_doctor(current_user)
+    db = request.app.state.db
+    query = {
+        "assigned_doctor": current_user["name"],
+        "status": {"$in": ["sent_to_doctor", "reviewed"]}  # FIX: Only show finalized (matches UI expectation)
+    }
+    if search:
+        query["patient_name"] = {"$regex": search, "$options": "i"}
+    items = await db.conversations.find(query, {"_id": 0}).sort("updated_at", -1).to_list(100)
+    return {"items": items}
+
+
+@api_router.get("/doctor/conversations/{conversation_id}")
+async def doctor_get_conversation(conversation_id: str, request: Request, current_user: dict = Depends(get_current_user)):
+    require_doctor(current_user)
+    conv = await request.app.state.db.conversations.find_one(
+        {"id": conversation_id, "assigned_doctor": current_user["name"]}, {"_id": 0}
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conv
+
+@api_router.post("/doctor/conversations/{conversation_id}/analysis")
+async def doctor_update_analysis(
+    conversation_id: str,
+    request: Request,
+    data: dict = Body(...),
+    current_user: dict = Depends(get_current_user),
+):
+    require_doctor(current_user)
+    db = request.app.state.db
+    conv = await db.conversations.find_one(
+        {"id": conversation_id, "assigned_doctor": current_user["name"]}, {"_id": 0}
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv["analysis"] = normalize_analysis(data or {})
+    conv["status"] = "reviewed"
+    conv["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.conversations.update_one(
+        {"id": conv["id"]},
+        {"$set": {"analysis": conv["analysis"], "status": conv["status"], "updated_at": conv["updated_at"]}},
+    )
+    return {"success": True}
+
+@api_router.get("/doctor/conversations/{conversation_id}/report")
+async def doctor_report(conversation_id: str, request: Request, current_user: dict = Depends(get_current_user)):
+    require_doctor(current_user)
+    conv = await request.app.state.db.conversations.find_one(
+        {"id": conversation_id, "assigned_doctor": current_user["name"]}, {"_id": 0}
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    pdf_bytes = build_pdf(conv, note=conv.get("analysis", {}).get("doctor_notes"))
+    filename = f"meditalk_summary_{conversation_id}.pdf"
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Content-Type": "application/pdf",
+    }
+    return StreamingResponse(BytesIO(pdf_bytes), media_type="application/pdf", headers=headers)
+
+# -----------------------------------------------------------------------------
+# File-based Doctor Auth (separate router)
+# -----------------------------------------------------------------------------
+
+auth_router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+@auth_router.post("/doctor/login", response_model=Token)
+async def doctor_login(payload: DoctorLoginRequest = Body(...)):
+    # Load file with allowed doctor credentials
+    if not DOCTOR_AUTH_PATH.exists():
+        raise HTTPException(status_code=500, detail="doctor_auth.json missing")
+
+    try:
+        allowed = json.loads(DOCTOR_AUTH_PATH.read_text())
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to read doctor_auth.json")
+
+    # expected format: [{ "name": "doc1", "password": "pass1" }, ...]
+    match = next((u for u in allowed if u.get("name") == payload.name), None)
+    if not match or match.get("password") != payload.password:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    # Issue JWT with role=doctor
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    token = create_access_token(
+        data={"sub": payload.name, "role": "doctor"},
+        expires_delta=access_token_expires,
+    )
+    return {"access_token": token, "token_type": "bearer"}
+
+# -----------------------------------------------------------------------------
+# Mount Routers
+# -----------------------------------------------------------------------------
 
 app.include_router(api_router)
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
+app.include_router(auth_router)  # Mounts /api/auth/doctor/login
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)

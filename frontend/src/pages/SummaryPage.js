@@ -31,57 +31,43 @@ export default function SummaryPage() {
     loadConversation();
   }, [conversationId]);
 
-  const loadConversation = async () => {
-    try {
-      // Get conversation
-      const convResponse = await axios.get(`${API}/conversations/${conversationId}`);
-      const conv = convResponse.data;
-      setConversation(conv);
+const loadConversation = async () => {
+  setLoading(true);
+  try {
+    const convResponse = await axios.get(`${API}/conversations/${conversationId}`);
+    const conv = convResponse.data;
+    setConversation(conv);
 
-      // Use AI to analyze conversation and extract structured data
-      try {
-        const analysisResponse = await axios.post(`${API}/analyze-conversation/${conversationId}`);
-        const analysis = analysisResponse.data.analysis;
-
-        setReportData({
-  symptoms: analysis.symptoms || ['No symptoms extracted'],
-  possible_conditions: analysis.possible_conditions || analysis.possibleconditions || ['Pending doctor evaluation'],
-  suggested_tests: analysis.suggested_tests || analysis.suggestedtests || ['To be determined by physician'],
-  medications: analysis.medications || [],
-  medicines: analysis.medicines || [],
-  doctor_notes: analysis.doctor_notes || analysis.doctornotes || ''
-});
-
-      } catch (analysisError) {
-        console.error('AI analysis failed, using fallback:', analysisError);
-        
-        // Fallback: Extract from conversation manually
-        const symptoms = [];
-        const conditions = [];
-        const tests = [];
-
-        conv.messages.forEach(msg => {
-          if (msg.role === 'user' && msg.content.length > 10) {
-            symptoms.push(msg.content);
-          }
-        });
-
-        setReportData({
-          symptoms: symptoms.length > 0 ? symptoms : ['Based on conversation history'],
-          possible_conditions: ['AI analysis unavailable - pending doctor evaluation'],
-          suggested_tests: ['To be determined by physician'],
-          medications: [],
-          doctor_notes: ''
-        });
-      }
-
-      setLoading(false);
-    } catch (error) {
-      console.error('Error loading conversation:', error);
-      toast.error('Failed to load conversation');
-      setLoading(false);
+    // FIX: Read analysis from conv (set by finalize), don't call doctor endpoint
+    if (conv.analysis) {
+      const analysis = conv.analysis;
+      setReportData({
+        symptoms: analysis.symptoms || ['No symptoms extracted'],
+        possible_conditions: analysis.possible_conditions || analysis.possibleconditions || ['Pending doctor evaluation'],
+        suggested_tests: analysis.suggested_tests || analysis.suggestedtests || ['To be determined by physician'],
+        medications: analysis.medications || [],
+        medicines: analysis.medicines || [],
+        doctor_notes: analysis.doctor_notes || analysis.doctornotes || ''
+      });
+    } else {
+      // Fallback if analysis missing (shouldn't happen after finalize)
+      setReportData({
+        symptoms: ['Conversation not finalized yet'],
+        possible_conditions: ['Pending finalization'],
+        suggested_tests: ['To be determined'],
+        medications: [],
+        medicines: [],
+        doctor_notes: ''
+      });
     }
-  };
+    setLoading(false);
+  } catch (error) {
+    console.error('Error loading conversation:', error);
+    toast.error('Failed to load conversation');
+    setLoading(false);
+  }
+};
+
 
   const handleDownloadPDF = async () => {
     if (!conversation) return;
