@@ -118,12 +118,14 @@ export default function DoctorDashboard() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="pt-0">
-                  <div className="text-sm text-muted-foreground mb-2">
-                    Status: {c.status || 'Open'}
-                  </div>
-                  <div className="text-xs text-gray-500">
+                <div className="text-sm mb-2">
+                    Status: <span className={c.status === 'reviewed' ? 'text-green-600 font-medium' : 'text-gray-600'}>
+                    {c.status === 'reviewed' ? '✓ Reviewed' : c.status || 'Open'}
+                    </span>
+                </div>
+                <div className="text-xs text-gray-500">
                     ID: {c.id.slice(-8)} • Updated: {new Date(c.updated_at).toLocaleDateString()}
-                  </div>
+                </div>
                 </CardContent>
               </Card>
             );

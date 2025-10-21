@@ -725,7 +725,7 @@ async def doctor_conversations(request: Request, search: Optional[str] = None, c
     db = request.app.state.db
     query = {
         "assigned_doctor": current_user["name"],
-        "status": "sent_to_doctor"  # FIX: Only show finalized (matches UI expectation)
+        "status": {"$in": ["sent_to_doctor", "reviewed"]}  # FIX: Only show finalized (matches UI expectation)
     }
     if search:
         query["patient_name"] = {"$regex": search, "$options": "i"}
