@@ -5,7 +5,7 @@ import axios from 'axios';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { ScrollArea } from '../components/ui/scroll-area';
-import { Plus, MessageCircle, LogOut, User } from 'lucide-react';
+import { Plus, MessageCircle, LogOut, User, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
@@ -44,79 +44,100 @@ export default function ChatDashboard() {
     }
   };
 
+  // NEW: Delete from UI only (not from database)
+  const handleDeleteFromUI = (chatId, e) => {
+    e.stopPropagation(); // Prevent card click navigation
+    setChats(chats.filter(chat => chat.id !== chatId));
+    toast.success('Chat removed from your view (still visible to doctor)');
+  };
+
   const formatDate = (dateString) => {
     return new Date(dateString).toLocaleDateString();
   };
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      <div className="bg-white shadow-sm border-b">
-        <div className="container mx-auto px-4 py-4">
-          <div className="flex justify-between items-center">
-            <h1 className="text-2xl font-bold text-gray-900">Your Chats</h1>
-            <div className="flex items-center gap-4">
-              <div className="flex items-center gap-2 text-gray-600">
-                <User className="h-4 w-4" />
-                <span>{user?.name}</span>
-              </div>
-              <Button variant="outline" onClick={logout}>
-                <LogOut className="h-4 w-4 mr-2" />
-                Logout
-              </Button>
-            </div>
+    <div className="min-h-screen bg-gradient-to-br from-teal-50 to-cyan-100">
+      <div className="max-w-6xl mx-auto p-6">
+        {/* Header */}
+        <div className="flex justify-between items-center mb-8">
+          <div className="flex items-center gap-3">
+            <MessageCircle className="h-8 w-8 text-teal-600" />
+            <h1 className="text-3xl font-bold text-teal-900">Your Conversations</h1>
           </div>
-        </div>
-      </div>
-
-      <div className="container mx-auto px-4 py-8">
-        <div className="mb-6">
-          <Button onClick={createNewChat} disabled={loading} className="mb-4">
-            <Plus className="h-4 w-4 mr-2" />
-            {loading ? 'Creating...' : 'New Chat'}
-          </Button>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {chats.map((chat) => (
-            <Card 
-              key={chat.id} 
-              className="cursor-pointer hover:shadow-lg transition-shadow"
-              onClick={() => navigate(`/chat/${chat.id}`)}
-            >
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-lg">
-                  <MessageCircle className="h-5 w-5" />
-                  Chat Session
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <p className="text-sm text-gray-600 mb-2">
-                  Created: {formatDate(chat.created_at)}
-                </p>
-                <p className="text-sm text-gray-600 mb-2">
-                  Messages: {chat.messages?.length || 0}
-                </p>
-                {chat.messages && chat.messages.length > 0 && (
-                  <p className="text-sm text-gray-500 truncate">
-                    Last: {chat.messages[chat.messages.length - 1].content.substring(0, 100)}...
-                  </p>
-                )}
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-
-        {chats.length === 0 && (
-          <div className="text-center py-12">
-            <MessageCircle className="h-12 w-12 text-gray-400 mx-auto mb-4" />
-            <h3 className="text-lg font-medium text-gray-900 mb-2">No chats yet</h3>
-            <p className="text-gray-600 mb-4">Create your first chat to get started</p>
-            <Button onClick={createNewChat} disabled={loading}>
-              <Plus className="h-4 w-4 mr-2" />
-              Create New Chat
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 bg-white px-4 py-2 rounded-lg shadow">
+              <User className="h-4 w-4 text-teal-600" />
+              <span className="text-sm font-medium">{user?.name}</span>
+            </div>
+            <Button variant="outline" onClick={logout}>
+              <LogOut className="h-4 w-4 mr-2" />
+              Logout
             </Button>
           </div>
-        )}
+        </div>
+
+        {/* New Chat Button */}
+        <Button
+          onClick={createNewChat}
+          disabled={loading}
+          className="mb-6 bg-teal-600 hover:bg-teal-700"
+        >
+          <Plus className="h-4 w-4 mr-2" />
+          Start New Conversation
+        </Button>
+
+        {/* Chats List */}
+        <ScrollArea className="h-[calc(100vh-250px)]">
+          {chats.length === 0 ? (
+            <Card className="text-center py-12 bg-white/50">
+              <CardContent>
+                <MessageCircle className="h-16 w-16 text-teal-300 mx-auto mb-4" />
+                <p className="text-gray-600 text-lg">No conversations yet</p>
+                <p className="text-sm text-gray-500 mt-2">Create your first chat to get started</p>
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid gap-4">
+              {chats.map((chat) => (
+                <Card
+                  key={chat.id}
+                  className="cursor-pointer hover:shadow-lg transition-shadow bg-white relative"
+                  onClick={() => navigate(`/chat/${chat.id}`)}
+                >
+                  <CardHeader>
+                    <CardTitle className="flex items-center justify-between">
+                      <span className="text-teal-800">Conversation</span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-normal text-gray-500">
+                          Created: {formatDate(chat.created_at)}
+                        </span>
+                        {/* NEW: Delete button */}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-red-500 hover:text-red-700 hover:bg-red-50"
+                          onClick={(e) => handleDeleteFromUI(chat.id, e)}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <p className="text-sm text-gray-600">
+                      Messages: {chat.messages?.length || 0}
+                    </p>
+                    {chat.messages && chat.messages.length > 0 && (
+                      <p className="text-xs text-gray-500 mt-2">
+                        Last: {chat.messages[chat.messages.length - 1].content.substring(0, 100)}...
+                      </p>
+                    )}
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          )}
+        </ScrollArea>
       </div>
     </div>
   );

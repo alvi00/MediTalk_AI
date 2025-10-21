@@ -1,7 +1,6 @@
-// src/pages/DoctorDashboard.js
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import api from '../utils/api';  // NEW: Use shared instance
+import api from '../utils/api';  // Use shared instance
 import { Input } from '../components/ui/input';
 import { Button } from '../components/ui/button';
 import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/card';
@@ -10,13 +9,13 @@ import { toast } from 'sonner';
 export default function DoctorDashboard() {
   const [items, setItems] = useState([]);
   const [q, setQ] = useState('');
-  const [retryCount, setRetryCount] = useState(0);  // NEW: For retry logic
+  const [retryCount, setRetryCount] = useState(0);
   const navigate = useNavigate();
 
   const verifyDoctor = async (retry = false) => {
     try {
       const { data } = await api.get('/auth/me');
-      console.log('Verify response:', data);  // DEBUG
+      console.log('Verify response:', data);
       if (data?.role !== 'doctor') {
         console.warn('Invalid role:', data?.role);
         navigate('/', { replace: true });
@@ -26,19 +25,17 @@ export default function DoctorDashboard() {
     } catch (err) {
       console.error('Verify error:', err.response?.status, err.message);
       if (err?.response?.status === 401 || err?.response?.status === 403) {
-        // NEW: If token exists but 401, retry once (handles rare post-navigate races)
         const token = localStorage.getItem('token');
         if (token && retryCount < 1) {
           console.log('Retrying verify after token set...');
           setRetryCount(1);
-          setTimeout(() => verifyDoctor(true), 500);  // Retry after delay
-          return true;  // Don't redirect yet
+          setTimeout(() => verifyDoctor(true), 500);
+          return true;
         }
         localStorage.removeItem('token');
-        navigate('/doctor/auth', { replace: true });  // Redirect to doctor auth, not root
+        navigate('/doctor/auth', { replace: true });
         return false;
       }
-      // Other errors: Continue (load() handles)
       toast.error('Session check failed; loading dashboard...');
       return true;
     }
@@ -48,7 +45,7 @@ export default function DoctorDashboard() {
     try {
       const params = search ? { search } : {};
       const { data } = await api.get('/doctor/conversations', { params });
-      console.log('Loaded conversations:', data.items?.length || 0);  // DEBUG
+      console.log('Loaded conversations:', data.items?.length || 0);
       setItems(data.items || []);
     } catch (err) {
       console.error('Load error:', err.response?.status);
@@ -65,10 +62,10 @@ export default function DoctorDashboard() {
     (async () => {
       const ok = await verifyDoctor();
       if (ok) {
-        load();  // Always load, even if verify had issues
+        load();
       }
     })();
-  }, []);  // Remove retryCount from deps to avoid loops
+  }, []); // Do not add retryCount to avoid infinite loop
 
   const handleSearch = () => load(q);
 
@@ -97,25 +94,40 @@ export default function DoctorDashboard() {
             </CardContent>
           </Card>
         ) : (
-          items.map((c) => (
-            <Card
-              key={c.id}
-              className="cursor-pointer hover:shadow-md transition-shadow"
-              onClick={() => navigate(`/doctor/patient/${c.id}`)}
-            >
-              <CardHeader>
-                <CardTitle>{c.patient_name || 'Unnamed Patient'}</CardTitle>
-              </CardHeader>
-              <CardContent className="pt-0">
-                <div className="text-sm text-muted-foreground mb-2">
-                  Status: {c.status || 'Open'}
-                </div>
-                <div className="text-xs text-gray-500">
-                  ID: {c.id.slice(-8)} • Updated: {new Date(c.updated_at).toLocaleDateString()}
-                </div>
-              </CardContent>
-            </Card>
-          ))
+          items.map((c) => {
+            // ✅ Format date for clarity
+            const createdDate = new Date(c.created_at).toLocaleDateString('en-US', {
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            });
+
+            return (
+              <Card
+                key={c.id}
+                className="cursor-pointer hover:shadow-md transition-shadow"
+                onClick={() => navigate(`/doctor/patient/${c.id}`)}
+              >
+                <CardHeader>
+                  <CardTitle className="flex items-center justify-between">
+                    <span>{c.patient_name || 'Unnamed Patient'}</span>
+                    <span className="text-sm font-normal text-muted-foreground">
+                      {createdDate}
+                    </span>
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="pt-0">
+                  <div className="text-sm text-muted-foreground mb-2">
+                    Status: {c.status || 'Open'}
+                  </div>
+                  <div className="text-xs text-gray-500">
+                    ID: {c.id.slice(-8)} • Updated: {new Date(c.updated_at).toLocaleDateString()}
+                  </div>
+                </CardContent>
+              </Card>
+            );
+          })
         )}
       </div>
     </div>

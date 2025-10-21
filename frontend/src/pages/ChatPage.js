@@ -210,7 +210,7 @@ const handleFinishTalk = async () => {
               data-testid="back-button"
               variant="ghost"
               size="icon"
-              onClick={() => navigate('/')}
+              onClick={() => navigate('/chat-dashboard')}
               className="hover:bg-teal-100"
             >
               <ArrowLeft className="w-5 h-5" />
@@ -230,14 +230,14 @@ const handleFinishTalk = async () => {
               <FileText className="w-4 h-4 mr-2" />
               Finish Talk
             </Button>
-            <Button
+            {/* <Button
               data-testid="generate-summary-btn"
               onClick={handleGenerateSummary}
               className="bg-teal-600 hover:bg-teal-700 text-white rounded-full"
             >
               <FileText className="w-4 h-4 mr-2" />
               Generate Summary
-            </Button>
+            </Button> */}
           </div>
         </div>
       </header>
