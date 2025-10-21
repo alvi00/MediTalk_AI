@@ -58,6 +58,13 @@ export default function LandingPage() {
           >
             Start Conversation
           </Button>
+            <Button
+          variant="outline"
+          onClick={() => navigate('/doctor-auth')}
+          className="px-6 py-2 rounded-full"
+        >
+          Doctor
+        </Button>
         </div>
       </header>
 
@@ -174,6 +181,7 @@ export default function LandingPage() {
                 </SelectContent>
               </Select>
             </div>
+           
             <Button
               data-testid="submit-patient-info-btn"
               onClick={handleStartConversation}

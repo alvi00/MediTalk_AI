@@ -39,32 +39,36 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
+  // ✅ Login
   const login = async (name, password) => {
     try {
       const response = await axios.post(`${API}/auth/login`, { name, password });
       const { access_token } = response.data;
-      
+
       localStorage.setItem('token', access_token);
       setToken(access_token);
       axios.defaults.headers.common['Authorization'] = `Bearer ${access_token}`;
-      
+      await fetchUser();
+
       return true;
     } catch (error) {
       throw error;
     }
   };
 
-  const register = async (name, password, gender, age) => {
+  // ✅ Register (now forwards preferred_doctor)
+  const register = async (name, password, gender, age, preferred_doctor) => {
     try {
-      const response = await axios.post(`${API}/auth/register`, { 
-        name, password, gender, age: parseInt(age) 
+      await axios.post(`${API}/auth/register`, {
+        name,
+        password,
+        gender,
+        age: parseInt(age),
+        preferred_doctor, // ✅ include doctor preference
       });
-      const { access_token } = response.data;
-      
-      localStorage.setItem('token', access_token);
-      setToken(access_token);
-      axios.defaults.headers.common['Authorization'] = `Bearer ${access_token}`;
-      
+
+      // ⚠️ No auto-create chat/conversation here, just login after register
+      await login(name, password);
       return true;
     } catch (error) {
       throw error;
@@ -84,7 +88,7 @@ export const AuthProvider = ({ children }) => {
     login,
     register,
     logout,
-    loading
+    loading,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

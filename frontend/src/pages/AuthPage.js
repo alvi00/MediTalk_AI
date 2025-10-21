@@ -1,5 +1,7 @@
-import { useState } from 'react';
+// src/pages/AuthPage.js
+import { useEffect, useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
+import axios from 'axios';
 import { useAuth } from '../contexts/AuthContext';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -8,6 +10,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../co
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
 import { Activity } from 'lucide-react';
 import { toast } from 'sonner';
+
+const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 export default function AuthPage() {
   const navigate = useNavigate();
@@ -21,6 +25,25 @@ export default function AuthPage() {
   const [loginData, setLoginData] = useState({ name: '', password: '' });
   const [registerData, setRegisterData] = useState({ name: '', password: '', gender: '', age: '' });
 
+  // NEW: Doctor selection state
+  const [doctors, setDoctors] = useState([]);
+  const [preferredDoctor, setPreferredDoctor] = useState('');
+
+  // Load doctors from backend (file-backed via doctor_auth.json)
+  useEffect(() => {
+    let active = true;
+    axios
+      .get(`${API}/doctors`)
+      .then(({ data }) => {
+        if (!active) return;
+        setDoctors(Array.isArray(data?.doctors) ? data.doctors : []);
+      })
+      .catch(() => setDoctors([]));
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const doLogin = async (e) => {
     e.preventDefault();
     if (!loginData.name || !loginData.password) {
@@ -32,7 +55,7 @@ export default function AuthPage() {
       await login(loginData.name, loginData.password);
       toast.success('Logged in successfully');
       navigate(next, { replace: true });
-    } catch (err) {
+    } catch {
       toast.error('Login failed');
     } finally {
       setLoading(false);
@@ -45,12 +68,24 @@ export default function AuthPage() {
       toast.error('Please fill in all fields');
       return;
     }
+    if (!preferredDoctor) {
+      toast.error('Please select a doctor');
+      return;
+    }
     setLoading(true);
     try {
-      await register(registerData.name, registerData.password, registerData.gender, registerData.age);
+      // Ensure AuthContext.register forwards preferred_doctor in the request body
+      // Example in AuthContext: axios.post('/api/auth/register', { name, password, gender, age, preferred_doctor })
+      await register(
+        registerData.name,
+        registerData.password,
+        registerData.gender,
+        registerData.age,
+        preferredDoctor // NEW: pass doctor choice
+      );
       toast.success('Account created');
       navigate(next, { replace: true });
-    } catch (err) {
+    } catch {
       toast.error('Registration failed');
     } finally {
       setLoading(false);
@@ -92,6 +127,7 @@ export default function AuthPage() {
                       value={loginData.name}
                       onChange={(e) => setLoginData({ ...loginData, name: e.target.value })}
                       placeholder="Enter your name"
+                      required
                     />
                   </div>
                   <div>
@@ -102,6 +138,8 @@ export default function AuthPage() {
                       value={loginData.password}
                       onChange={(e) => setLoginData({ ...loginData, password: e.target.value })}
                       placeholder="Enter your password"
+                      required
+                      autoComplete="current-password"
                     />
                   </div>
                   <Button type="submit" className="w-full" disabled={loading}>
@@ -119,6 +157,8 @@ export default function AuthPage() {
                       value={registerData.name}
                       onChange={(e) => setRegisterData({ ...registerData, name: e.target.value })}
                       placeholder="Choose a username"
+                      required
+                      autoComplete="username"
                     />
                   </div>
                   <div>
@@ -129,6 +169,8 @@ export default function AuthPage() {
                       value={registerData.password}
                       onChange={(e) => setRegisterData({ ...registerData, password: e.target.value })}
                       placeholder="Create a password"
+                      required
+                      autoComplete="new-password"
                     />
                   </div>
                   <div>
@@ -141,6 +183,7 @@ export default function AuthPage() {
                       placeholder="Your age"
                       min="1"
                       max="120"
+                      required
                     />
                   </div>
                   <div>
@@ -150,6 +193,7 @@ export default function AuthPage() {
                       className="w-full border rounded-md p-2"
                       value={registerData.gender}
                       onChange={(e) => setRegisterData({ ...registerData, gender: e.target.value })}
+                      required
                     >
                       <option value="">Select gender</option>
                       <option value="male">Male</option>
@@ -157,6 +201,26 @@ export default function AuthPage() {
                       <option value="other">Other</option>
                     </select>
                   </div>
+
+                  {/* NEW: Doctor selector populated from /api/doctors */}
+                  <div>
+                    <Label htmlFor="reg-doctor">Choose Doctor</Label>
+                    <select
+                      id="reg-doctor"
+                      className="w-full border rounded-md p-2"
+                      value={preferredDoctor}
+                      onChange={(e) => setPreferredDoctor(e.target.value)}
+                      required
+                    >
+                      <option value="">Select a doctor</option>
+                      {doctors.map((d) => (
+                        <option key={d.name} value={d.name}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
                   <Button type="submit" className="w-full" disabled={loading}>
                     {loading ? 'Creating...' : 'Create account'}
                   </Button>

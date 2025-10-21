@@ -108,39 +108,43 @@ export default function ChatPage() {
     }
   };
 
-  const sendMessage = async () => {
-    if (!inputMessage.trim()) return;
+const sendMessage = async () => {
+  if (!inputMessage.trim()) return;
 
-    const userMessage = {
-      role: 'user',
-      content: inputMessage,
-      timestamp: new Date().toISOString(),
-    };
-
-    setMessages((prev) => [...prev, userMessage]);
-    setInputMessage('');
-    setLoading(true);
-
-    try {
-      const response = await axios.post(`${API}/chat`, {
-        conversation_id: conversationId,
-        message: inputMessage,
-      });
-
-      const aiMessage = response.data.message;
-      setMessages((prev) => [...prev, aiMessage]);
-      speak(aiMessage.content);
-
-      if (response.data.should_end_conversation) {
-        toast.success('Conversation complete! You can now view the summary.');
-      }
-    } catch (error) {
-      console.error('Error sending message:', error);
-      toast.error('Failed to send message');
-    } finally {
-      setLoading(false);
-    }
+  const userMessage = {
+    role: 'user',
+    content: inputMessage,
+    timestamp: new Date().toISOString(),
   };
+
+  setMessages((prev) => [...prev, userMessage]);
+  setInputMessage('');
+  setLoading(true);
+
+  try {
+    const response = await axios.post(`${API}/chat`, {
+      conversation_id: conversationId,
+      message: inputMessage,
+    });
+
+    const aiMessage = response.data.message;
+    setMessages((prev) => [...prev, aiMessage]);
+    speak(aiMessage.content);
+
+    // ✅ Auto-finalize if backend signals end
+    if (response.data.should_end_conversation) {
+      toast.success('Conversation ending. Finalizing...');
+      await handleFinishTalk(); // Auto-finalize on end phrases
+    }
+
+  } catch (error) {
+    console.error('Error sending message:', error);
+    toast.error('Failed to send message');
+  } finally {
+    setLoading(false);
+  }
+};
+
 
   const handleImageUpload = async (event) => {
     const file = event.target.files[0];
@@ -170,26 +174,26 @@ export default function ChatPage() {
 
   // 🔥 The magic button
 const handleFinishTalk = async () => {
+  if (!conversationId) return;
+  setLoading(true);
   try {
-    setLoading(true);
-    toast.info('Analyzing conversation summary...');
-
-    const response = await axios.post(`${API}/chat`, {
-      conversation_id: conversationId,
-      message: 'End of conversation. Please extract the reported symptoms, possible conditions, and suggested medical tests.',
-      end_conversation: true,
-    });
-
-    console.log('AI summary:', response.data.analysis); // <-- debug
-    toast.success('Summary generated successfully!');
-    navigate(`/summary/${conversationId}`);
+    toast.info('Finalizing conversation...');
+    await axios.post(`${API}/conversations/${conversationId}/finalize`);  // FIX: Use axios, not undefined api
+    toast.success('Conversation sent to your doctor!');
+    navigate('/thank-you');  // FIX: Go to thank-you page as you requested
   } catch (error) {
-    console.error('Error finishing talk:', error);
-    toast.error('Failed to generate summary');
+    console.error('Finalize error:', error);
+    if (error.response?.status === 404) {
+      toast.error('Conversation not found');
+    } else {
+      toast.error('Failed to finalize');
+    }
   } finally {
     setLoading(false);
   }
 };
+
+
 
 
   const handleGenerateSummary = () => {
