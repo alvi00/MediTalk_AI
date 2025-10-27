@@ -320,6 +320,7 @@ const handleFinishTalk = async () => {
                 type="file"
                 id="image-upload"
                 accept="image/*"
+                capture="environment"
                 className="hidden"
                 onChange={handleImageUpload}
               />

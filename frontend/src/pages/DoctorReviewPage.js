@@ -371,6 +371,32 @@ export default function DoctorReviewPage() {
             </p>
           )}
         </Card>
+        {conversation?.messages?.some(m => m.imageurl) && (
+          <Card className="p-6 mb-4 bg-white shadow-md">
+            <h2 className="text-lg font-semibold text-teal-800 mb-3">Attachments</h2>
+            <div className="flex flex-wrap gap-3">
+              {conversation.messages
+                .filter(m => m.imageurl)
+                .map((m, idx) => (
+                  <a
+                    key={idx}
+                    href={m.imageurl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="block"
+                    title={m.timestamp}
+                  >
+                    <img
+                      src={m.imageurl}
+                      alt="Uploaded attachment"
+                      className="h-24 w-24 object-cover rounded border"
+                    />
+                  </a>
+                ))}
+            </div>
+          </Card>
+        )}
+
       </div>
     </div>
   );
