@@ -25,6 +25,9 @@ export default function DoctorReviewPage() {
     doctor_notes: ''
   });
 
+  // Added for click-to-enlarge modal
+  const [selectedImage, setSelectedImage] = useState(null);
+
   useEffect(() => {
     loadConversation();
   }, [conversationId]);
@@ -34,7 +37,7 @@ export default function DoctorReviewPage() {
     try {
       const { data } = await api.get(`/doctor/conversations/${conversationId}`);
       setConversation(data);
-      
+
       if (data.analysis) {
         const analysis = data.analysis;
         setReportData({
@@ -71,7 +74,7 @@ export default function DoctorReviewPage() {
       const response = await api.get(`/doctor/conversations/${conversationId}/report`, {
         responseType: 'blob'
       });
-      
+
       const url = window.URL.createObjectURL(new Blob([response.data]));
       const link = document.createElement('a');
       link.href = url;
@@ -80,7 +83,7 @@ export default function DoctorReviewPage() {
       link.click();
       link.remove();
       window.URL.revokeObjectURL(url);
-      
+
       toast.success('Report downloaded successfully');
     } catch (error) {
       console.error('Error downloading report:', error);
@@ -371,7 +374,54 @@ export default function DoctorReviewPage() {
             </p>
           )}
         </Card>
+
+        {/* Attachments */}
+        {conversation?.messages?.some((m) => m.image_url) && (
+          <Card className="p-6 mb-4 bg-white shadow-md">
+            <h2 className="text-lg font-semibold text-teal-800 mb-3">Attachments</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+              {conversation.messages
+                .filter((m) => m.image_url)
+                .map((m, idx) => (
+                  <a
+                    key={idx}
+                    href={m.image_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="block"
+                    title={m.timestamp}
+                    onClick={(e) => {
+                      // Use modal instead of navigating away
+                      e.preventDefault();
+                      setSelectedImage(m.image_url);
+                    }}
+                  >
+                    <img
+                      src={m.image_url}
+                      alt="Attachment"
+                      className="h-48 w-48 md:h-64 md:w-64 object-contain rounded border cursor-zoom-in"
+                      loading="lazy"
+                    />
+                  </a>
+                ))}
+            </div>
+          </Card>
+        )}
       </div>
+
+      {/* Fullscreen Image Modal */}
+      {selectedImage && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+          onClick={() => setSelectedImage(null)}
+        >
+          <img
+            src={selectedImage}
+            alt="Full view"
+            className="max-h-[85vh] w-auto rounded shadow-2xl"
+          />
+        </div>
+      )}
     </div>
   );
 }

@@ -158,7 +158,7 @@ const sendMessage = async () => {
         await axios.post(`${API}/analyze-image`, {
           conversation_id: conversationId,
           image_base64: base64,
-          prompt: 'Analyze this medical report/image and provide insights.',
+          prompt: 'Please review this medical document and respond with a brief acknowledgment only.',
         });
         await loadConversation();
         toast.success('Image analyzed successfully');
@@ -247,31 +247,22 @@ const handleFinishTalk = async () => {
         <div className="max-w-4xl mx-auto">
           <ScrollArea className="h-[calc(100vh-300px)]">
             <div className="space-y-4 pb-4">
-              {messages.map((msg, index) => (
+              {messages.map((m, idx) => (
                 <div
-                  key={index}
-                  data-testid={`message-${msg.role}-${index}`}
-                  className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                  key={idx}
+                  className={`mb-3 ${m.role === 'user' ? 'text-right' : 'text-left'}`}
                 >
-                  <Card
-                    className={`max-w-[75%] p-4 ${
-                      msg.role === 'user'
-                        ? 'bg-teal-600 text-white border-teal-600'
-                        : 'bg-white text-slate-800 border-slate-200'
-                    } shadow-md`}
-                  >
-                    {msg.image_url && (
-                      <div className="mb-2 text-sm opacity-80">📎 Medical image uploaded</div>
-                    )}
-                    <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
-                    <p
-                      className={`text-xs mt-2 ${
-                        msg.role === 'user' ? 'text-teal-100' : 'text-slate-500'
-                      }`}
-                    >
-                      {new Date(msg.timestamp).toLocaleTimeString()}
-                    </p>
-                  </Card>
+                  {m.image_url ? (
+                    <img
+                      src={m.image_url}
+                      alt="Medical document"
+                      className="inline-block max-w-[260px] rounded border"
+                    />
+                  ) : (
+                    <Card className="inline-block px-3 py-2">
+                      <span>{m.content}</span>
+                    </Card>
+                  )}
                 </div>
               ))}
               {loading && (
@@ -329,6 +320,7 @@ const handleFinishTalk = async () => {
                 type="file"
                 id="image-upload"
                 accept="image/*"
+                capture="environment"
                 className="hidden"
                 onChange={handleImageUpload}
               />
