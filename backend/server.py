@@ -50,6 +50,9 @@ SECRET_KEY = os.environ.get("SECRET_KEY", "your-secret-key-here-change-in-produc
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 
+# Keep false unless you want uploads to appear instantly in the doctor dashboard
+AUTO_FINALIZE_ON_IMAGE = os.environ.get("AUTO_FINALIZE_ON_IMAGE", "false").lower() == "true"
+
 if not GEMINI_API_KEY:
     logging.warning("No GEMINI_API_KEY found; GenAI features will be disabled.")
 
@@ -100,10 +103,8 @@ def require_doctor(user: dict):
     if user.get("role", "patient") != "doctor":
         raise HTTPException(status_code=403, detail="Doctor access required")
 
-# Doctor auth file path (for login and loading names)
 DOCTOR_AUTH_PATH = Path(__file__).parent / "doctor_auth.json"
 
-# NEW: Helper to load doctor names from doctor_auth.json (public, no auth needed)
 def load_doctor_names() -> list[str]:
     try:
         if not DOCTOR_AUTH_PATH.exists():
@@ -155,7 +156,9 @@ class ChatRequest(BaseModel):
 class ImageAnalysisRequest(BaseModel):
     conversation_id: str
     image_base64: str
-    prompt: str = "Analyze this medical report/image and provide insights about any abnormalities, test results, or medical findings."
+    prompt: str = (
+        "Analyze this medical report/image and provide insights about any abnormalities, test results, or medical findings."
+    )
 
 class ReportData(BaseModel):
     patient_name: str
@@ -175,7 +178,7 @@ class User(BaseModel):
     gender: Optional[str] = None
     age: Optional[int] = None
     role: str = "patient"
-    preferred_doctor: Optional[str] = None  # NEW
+    preferred_doctor: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 class UserRegister(BaseModel):
@@ -184,7 +187,7 @@ class UserRegister(BaseModel):
     gender: Optional[str] = None
     age: Optional[int] = None
     role: Optional[str] = "patient"
-    preferred_doctor: Optional[str] = None  # NEW
+    preferred_doctor: Optional[str] = None
 
 class UserLogin(BaseModel):
     name: str
@@ -204,12 +207,12 @@ class DoctorLoginRequest(BaseModel):  # For file-based doctor login
 
 def normalize_analysis(analysis: dict) -> dict:
     return {
-        "symptoms": analysis.get("symptoms", []),
-        "possible_conditions": analysis.get("possible_conditions") or analysis.get("possibleconditions", []),
-        "suggested_tests": analysis.get("suggested_tests") or analysis.get("suggestedtests", []),
-        "medications": analysis.get("medications", []),
-        "medicines": analysis.get("medicines", []),
-        "doctor_notes": analysis.get("doctor_notes") or analysis.get("doctornotes") or analysis.get("summary", ""),
+        "symptoms": analysis.get("symptoms", []) or [],
+        "possible_conditions": analysis.get("possible_conditions") or analysis.get("possibleconditions", []) or [],
+        "suggested_tests": analysis.get("suggested_tests") or analysis.get("suggestedtests", []) or [],
+        "medications": analysis.get("medications", []) or [],
+        "medicines": analysis.get("medicines", []) or [],
+        "doctor_notes": analysis.get("doctor_notes") or analysis.get("doctornotes") or analysis.get("summary", "") or "",
     }
 
 async def compute_analysis_from_history(client: Optional[genai.Client], gemini_model: str, messages: List[dict]) -> dict:
@@ -352,7 +355,7 @@ async def root():
     return {"message": "MediTalk AI API is running (Gemini backend)"}
 
 # -----------------------------------------------------------------------------
-# Auth Endpoints (DB-backed for patients/optional doctors)
+# Auth Endpoints
 # -----------------------------------------------------------------------------
 
 @api_router.post("/auth/register", response_model=Token)
@@ -362,7 +365,6 @@ async def register(user_data: UserRegister, request: Request):
     if existing_user:
         raise HTTPException(status_code=400, detail="Username already registered")
 
-    # Validate doctor selection if provided
     chosen = user_data.preferred_doctor
     if chosen:
         allowed = load_doctor_names()
@@ -376,7 +378,7 @@ async def register(user_data: UserRegister, request: Request):
         gender=user_data.gender,
         age=user_data.age,
         role=role,
-        preferred_doctor=chosen,  # NEW
+        preferred_doctor=chosen,
     )
     await db.users.insert_one(user.model_dump())
     access_token = create_access_token({"sub": user.name}, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
@@ -391,7 +393,6 @@ async def login(user_credentials: UserLogin, request: Request):
     access_token = create_access_token({"sub": user["name"]}, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
     return {"access_token": access_token, "token_type": "bearer"}
 
-# File-based doctor login (separate router below)
 @api_router.get("/auth/me")
 async def me(current_user: dict = Depends(get_current_user)):
     return {
@@ -400,14 +401,14 @@ async def me(current_user: dict = Depends(get_current_user)):
         "age": current_user.get("age"),
         "created_at": current_user.get("created_at"),
         "role": current_user.get("role", "patient"),
-        "preferred_doctor": current_user.get("preferred_doctor"),  # NEW
+        "preferred_doctor": current_user.get("preferred_doctor"),
     }
 
 # -----------------------------------------------------------------------------
-# Doctors Directory (PUBLIC: no auth required for patient signup)
+# Doctors Directory (PUBLIC)
 # -----------------------------------------------------------------------------
 
-@api_router.get("/doctors")  # FIX: Removed Depends(get_current_user) to make public
+@api_router.get("/doctors")
 async def list_doctors():
     names = load_doctor_names()
     return {"doctors": [{"name": n} for n in names]}
@@ -431,7 +432,7 @@ async def create_chat(request: Request, current_user: dict = Depends(get_current
         patient_age=current_user.get("age"),
         patient_gender=current_user.get("gender"),
         user_name=current_user["name"],
-        assigned_doctor=current_user.get("preferred_doctor") or None,  # NEW
+        assigned_doctor=current_user.get("preferred_doctor") or None,
     )
     await request.app.state.db.conversations.insert_one(conv.model_dump())
     return conv
@@ -446,7 +447,7 @@ async def create_conversation(
     request: Request,
     current_user: dict = Depends(get_current_user),
 ):
-    assigned = input.assigned_doctor or current_user.get("preferred_doctor") or None  # NEW
+    assigned = input.assigned_doctor or current_user.get("preferred_doctor") or None
     conv = Conversation(
         patient_name=input.patient_name,
         patient_age=input.patient_age,
@@ -476,8 +477,14 @@ async def finalize_conversation(conversation_id: str, request: Request, current_
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    if not conv.get("analysis"):
-        conv["analysis"] = await compute_analysis_from_history(client, GEMINI_MODEL, conv.get("messages", []))
+    # Always complement missing fields from chat history
+    conv["analysis"] = conv.get("analysis") or {}
+    hist = await compute_analysis_from_history(client, GEMINI_MODEL, conv.get("messages", []))
+    hist = normalize_analysis(hist or {})
+    need = ["symptoms","possible_conditions","suggested_tests","medications","medicines","doctor_notes"]
+    for k in need:
+        if not conv["analysis"].get(k):
+            conv["analysis"][k] = hist.get(k) or ([] if k != "doctor_notes" else "")
 
     conv["status"] = "sent_to_doctor"
     conv["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -574,7 +581,21 @@ async def analyze_image(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    image_bytes = base64.b64decode(body.image_base64)
+    # Normalize base64 (strip data URL if present)
+    payload = body.image_base64 or ""
+    if payload.startswith("data:"):
+        try:
+            payload = payload.split(",", 1)[1]
+        except Exception:
+            pass
+    try:
+        image_bytes = base64.b64decode(payload)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image_base64: {e}")
+
+    image_data_url = f"data:image/jpeg;base64,{payload}"
+
+    # Temp file upload for multimodal model
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmpf:
         tmpf.write(image_bytes)
         tmp_path = tmpf.name
@@ -590,39 +611,103 @@ async def analyze_image(
     except Exception:
         pass
 
-    ai_text = "GenAI disabled; set GEMINI_API_KEY to enable image analysis."
+    # Ask for structured JSON that matches Summary/Doctor pages
+    schema = {
+        "type": "object",
+        "properties": {
+            "symptoms": {"type": "array", "items": {"type": "string"}},
+            "possible_conditions": {"type": "array", "items": {"type": "string"}},
+            "suggested_tests": {"type": "array", "items": {"type": "string"}},
+            "medications": {"type": "array", "items": {"type": "string"}},
+            "medicines": {"type": "array", "items": {"type": "string"}},
+            "doctor_notes": {"type": "string"},
+        },
+        "required": ["symptoms","possible_conditions","suggested_tests","medications","medicines","doctor_notes"],
+    }
+    generation_config = {"response_mime_type": "application/json", "response_schema": schema}
+
+    parsed = None
+    ai_raw = "GenAI disabled; set GEMINI_API_KEY to enable image analysis."
     if client and uploaded_file:
-        prompt_text = f"Analyze medical image/report.\nUser prompt: {body.prompt}"
+        prompt_text = (
+            "From this medical report/photo, extract ONLY the following fields as JSON: "
+            "symptoms, possible_conditions, suggested_tests, medications, medicines, doctor_notes. "
+            "Put exact prescription names and strengths in 'medications' and general OTC options in 'medicines'. "
+            "No explanations."
+        )
         try:
             resp = await client.aio.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=[prompt_text, uploaded_file],
+                config=generation_config,
             )
-            ai_text = getattr(resp, "text", str(resp))
+            ai_raw = getattr(resp, "text", str(resp))
+            parsed = json.loads(ai_raw)
         except Exception as e:
-            ai_text = f"Error generating analysis: {e}"
+            ai_raw = f"Error generating analysis: {e}"
 
-    # Save messages
-    preview = f"data:image/jpeg;base64,{body.image_base64[:200]}..."
+    # Build analysis from image JSON first
+    image_analysis = normalize_analysis(parsed or {})
+    analysis = conv.get("analysis") or {}
+
+    def merge_list(a, b):
+        return sorted({*(a or []), *(b or [])})
+
+    analysis["symptoms"] = merge_list(analysis.get("symptoms"), image_analysis.get("symptoms"))
+    analysis["possible_conditions"] = merge_list(analysis.get("possible_conditions"), image_analysis.get("possible_conditions"))
+    analysis["suggested_tests"] = merge_list(analysis.get("suggested_tests"), image_analysis.get("suggested_tests"))
+    analysis["medications"] = merge_list(analysis.get("medications"), image_analysis.get("medications"))
+    analysis["medicines"] = merge_list(analysis.get("medicines"), image_analysis.get("medicines"))
+    if not analysis.get("doctor_notes"):
+        analysis["doctor_notes"] = image_analysis.get("doctor_notes") or ""
+    analysis["last_image_analysis"] = ai_raw
+
+    # Also merge chat-derived fields so symptoms/tests populate even without finalize
+    hist = await compute_analysis_from_history(client, GEMINI_MODEL, conv.get("messages", []))
+    hist = normalize_analysis(hist or {})
+    analysis["symptoms"] = merge_list(analysis.get("symptoms"), hist.get("symptoms"))
+    analysis["suggested_tests"] = merge_list(analysis.get("suggested_tests"), hist.get("suggested_tests"))
+    analysis["possible_conditions"] = merge_list(analysis.get("possible_conditions"), hist.get("possible_conditions"))
+    analysis["medications"] = merge_list(analysis.get("medications"), hist.get("medications"))
+    analysis["medicines"] = merge_list(analysis.get("medicines"), hist.get("medicines"))
+    if not analysis.get("doctor_notes"):
+        analysis["doctor_notes"] = hist.get("doctor_notes") or ""
+
+    conv["analysis"] = analysis  # persist structured results
+
+    # Messages: show image and brief acknowledgment to patient
     user_msg = Message(
         role="user",
-        content="[Uploaded medical image/report]",
+        content="",
         timestamp=datetime.now(timezone.utc).isoformat(),
-        image_url=preview,
+        image_url=image_data_url,
     )
+    safe_text = "Thanks—your document has been reviewed; your care team will follow up if anything needs attention."
     assistant_msg = Message(
         role="assistant",
-        content=ai_text,
+        content=safe_text,
         timestamp=datetime.now(timezone.utc).isoformat(),
     )
+
     conv.setdefault("messages", []).append(user_msg.model_dump())
     conv["messages"].append(assistant_msg.model_dump())
+
+    # Optional status push (you keep this false)
+    if AUTO_FINALIZE_ON_IMAGE:
+        conv["status"] = "sent_to_doctor"
+
     conv["updated_at"] = datetime.now(timezone.utc).isoformat()
     await db.conversations.update_one(
         {"id": body.conversation_id},
-        {"$set": {"messages": conv["messages"], "updated_at": conv["updated_at"]}},
+        {"$set": {
+            "messages": conv["messages"],
+            "updated_at": conv["updated_at"],
+            "analysis": conv["analysis"],
+            **({"status": conv["status"]} if AUTO_FINALIZE_ON_IMAGE else {}),
+        }},
     )
-    return {"success": True, "analysis": ai_text, "message": assistant_msg.model_dump()}
+
+    return {"success": True, "message": assistant_msg.model_dump()}
 
 # -----------------------------------------------------------------------------
 # Analyze Conversation (doctor-only)
@@ -635,7 +720,6 @@ async def analyze_conversation(
     note: Optional[str] = Body(None),
     current_user: dict = Depends(get_current_user),
 ):
-    # Doctor-only: patients should not access raw analysis directly
     require_doctor(current_user)
     db = request.app.state.db
     client = request.app.state.genai_client
@@ -646,7 +730,6 @@ async def analyze_conversation(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # Recompute or reuse analysis
     analysis = conv.get("analysis") or await compute_analysis_from_history(client, GEMINI_MODEL, conv.get("messages", []))
     conv["analysis"] = analysis
     conv["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -695,7 +778,6 @@ def build_pdf(conversation: dict, note: Optional[str] = None) -> bytes:
     if note:
         analysis["doctor_notes"] = note
 
-    # Analysis sections
     def list_section(title: str, items: List[str]):
         elements.append(Paragraph(title, styles["Heading2"]))
         if not items:
@@ -725,13 +807,12 @@ async def doctor_conversations(request: Request, search: Optional[str] = None, c
     db = request.app.state.db
     query = {
         "assigned_doctor": current_user["name"],
-        "status": {"$in": ["sent_to_doctor", "reviewed"]}  # FIX: Only show finalized (matches UI expectation)
+        "status": {"$in": ["sent_to_doctor", "reviewed"]}  # Only show finalized to doctors
     }
     if search:
         query["patient_name"] = {"$regex": search, "$options": "i"}
     items = await db.conversations.find(query, {"_id": 0}).sort("updated_at", -1).to_list(100)
     return {"items": items}
-
 
 @api_router.get("/doctor/conversations/{conversation_id}")
 async def doctor_get_conversation(conversation_id: str, request: Request, current_user: dict = Depends(get_current_user)):
@@ -790,7 +871,6 @@ auth_router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 @auth_router.post("/doctor/login", response_model=Token)
 async def doctor_login(payload: DoctorLoginRequest = Body(...)):
-    # Load file with allowed doctor credentials
     if not DOCTOR_AUTH_PATH.exists():
         raise HTTPException(status_code=500, detail="doctor_auth.json missing")
 
@@ -799,12 +879,10 @@ async def doctor_login(payload: DoctorLoginRequest = Body(...)):
     except Exception:
         raise HTTPException(status_code=500, detail="Failed to read doctor_auth.json")
 
-    # expected format: [{ "name": "doc1", "password": "pass1" }, ...]
     match = next((u for u in allowed if u.get("name") == payload.name), None)
     if not match or match.get("password") != payload.password:
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    # Issue JWT with role=doctor
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     token = create_access_token(
         data={"sub": payload.name, "role": "doctor"},
@@ -817,7 +895,7 @@ async def doctor_login(payload: DoctorLoginRequest = Body(...)):
 # -----------------------------------------------------------------------------
 
 app.include_router(api_router)
-app.include_router(auth_router)  # Mounts /api/auth/doctor/login
+app.include_router(auth_router)
 
 # -----------------------------------------------------------------------------
 # Logging
