@@ -8,7 +8,7 @@ import logging
 import tempfile
 from io import BytesIO
 from pathlib import Path
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 from typing import List, Optional
 from contextlib import asynccontextmanager
 
@@ -20,13 +20,13 @@ from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, ConfigDict
 
-# PDF generation
+# PDF
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from reportlab.lib import colors
 
-# GenAI
+# GenAI (Gemini)
 from google import genai
 
 # Auth
@@ -50,7 +50,6 @@ SECRET_KEY = os.environ.get("SECRET_KEY", "your-secret-key-here-change-in-produc
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 
-# Keep false unless you want uploads to appear instantly in the doctor dashboard
 AUTO_FINALIZE_ON_IMAGE = os.environ.get("AUTO_FINALIZE_ON_IMAGE", "false").lower() == "true"
 
 if not GEMINI_API_KEY:
@@ -156,9 +155,7 @@ class ChatRequest(BaseModel):
 class ImageAnalysisRequest(BaseModel):
     conversation_id: str
     image_base64: str
-    prompt: str = (
-        "Analyze this medical report/image and provide insights about any abnormalities, test results, or medical findings."
-    )
+    prompt: str = "Analyze this medical report/image and provide insights about any abnormalities, test results, or medical findings."
 
 class ReportData(BaseModel):
     patient_name: str
@@ -177,6 +174,8 @@ class User(BaseModel):
     password_hash: str
     gender: Optional[str] = None
     age: Optional[int] = None
+    dob: Optional[str] = None              # ISO date
+    nid_number: Optional[str] = None       # unique identifier
     role: str = "patient"
     preferred_doctor: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -186,6 +185,8 @@ class UserRegister(BaseModel):
     password: str
     gender: Optional[str] = None
     age: Optional[int] = None
+    dob: Optional[str] = None
+    nid_number: Optional[str] = None
     role: Optional[str] = "patient"
     preferred_doctor: Optional[str] = None
 
@@ -197,8 +198,21 @@ class Token(BaseModel):
     access_token: str
     token_type: str
 
-class DoctorLoginRequest(BaseModel):  # For file-based doctor login
+class DoctorLoginRequest(BaseModel):
     name: str
+    password: str
+
+class NIDOcrRequest(BaseModel):
+    image_base64: str
+
+class NIDOcrResponse(BaseModel):
+    name: str
+    dob: str
+    nid_number: str
+    age: int
+
+class NIDLoginRequest(BaseModel):
+    image_base64: str
     password: str
 
 # -----------------------------------------------------------------------------
@@ -293,6 +307,14 @@ Conversation:
             "doctor_notes": f"Error generating analysis: {e}",
         }
 
+def compute_age_from_iso(dob_iso: str) -> int:
+    try:
+        y, m, d = map(int, dob_iso.split("-"))
+        today = date.today()
+        return today.year - y - ((today.month, today.day) < (m, d))
+    except Exception:
+        return 0
+
 # -----------------------------------------------------------------------------
 # App / Lifespan
 # -----------------------------------------------------------------------------
@@ -307,6 +329,10 @@ async def lifespan(app: FastAPI):
         await app.state.db.users.create_index("name", unique=True)
     except Exception as e:
         logging.warning(f"User index create warning: {e}")
+    try:
+        await app.state.db.users.create_index("nid_number", unique=True, sparse=True)
+    except Exception as e:
+        logging.warning(f"NID index create warning: {e}")
     try:
         await app.state.db.conversations.create_index([("user_name", 1), ("updated_at", -1)])
         await app.state.db.conversations.create_index([("assigned_doctor", 1), ("updated_at", -1)])
@@ -355,7 +381,7 @@ async def root():
     return {"message": "MediTalk AI API is running (Gemini backend)"}
 
 # -----------------------------------------------------------------------------
-# Auth Endpoints
+# Auth Endpoints (patients + optional doctors)
 # -----------------------------------------------------------------------------
 
 @api_router.post("/auth/register", response_model=Token)
@@ -365,18 +391,33 @@ async def register(user_data: UserRegister, request: Request):
     if existing_user:
         raise HTTPException(status_code=400, detail="Username already registered")
 
+    # Validate doctor selection if provided
     chosen = user_data.preferred_doctor
     if chosen:
         allowed = load_doctor_names()
         if chosen not in allowed:
             raise HTTPException(status_code=400, detail="Selected doctor is not available")
 
+    # Enforce unique NID if supplied
+    if user_data.nid_number:
+        exists_nid = await db.users.find_one({"nid_number": user_data.nid_number})
+        if exists_nid:
+            raise HTTPException(status_code=400, detail="NID already registered")
+
     role = user_data.role if user_data.role in ("patient", "doctor") else "patient"
+
+    # Compute age from dob if provided
+    age = user_data.age
+    if user_data.dob and not age:
+        age = compute_age_from_iso(user_data.dob)
+
     user = User(
         name=user_data.name,
         password_hash=get_password_hash(user_data.password),
         gender=user_data.gender,
-        age=user_data.age,
+        age=age,
+        dob=user_data.dob,
+        nid_number=user_data.nid_number,
         role=role,
         preferred_doctor=chosen,
     )
@@ -399,10 +440,96 @@ async def me(current_user: dict = Depends(get_current_user)):
         "name": current_user["name"],
         "gender": current_user.get("gender"),
         "age": current_user.get("age"),
+        "dob": current_user.get("dob"),
+        "nid_number": current_user.get("nid_number"),
         "created_at": current_user.get("created_at"),
         "role": current_user.get("role", "patient"),
         "preferred_doctor": current_user.get("preferred_doctor"),
     }
+
+# NID OCR for sign-up prefilling
+@api_router.post("/auth/ocr-nid", response_model=NIDOcrResponse)
+async def ocr_nid(body: NIDOcrRequest, request: Request):
+    client = request.app.state.genai_client
+    if not client:
+        raise HTTPException(status_code=503, detail="OCR temporarily unavailable")
+
+    payload = body.image_base64.split(",", 1)[1] if body.image_base64.startswith("data:") else body.image_base64
+    try:
+        _ = base64.b64decode(payload)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image_base64: {e}")
+
+    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmpf:
+        tmpf.write(base64.b64decode(payload))
+        tmp_path = tmpf.name
+
+    uploaded = None
+    try:
+        uploaded = await client.aio.files.upload(file=tmp_path)
+    except Exception as e:
+        logging.error(f"NID upload failed: {e}")
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+
+    schema = {
+        "type":"object",
+        "properties":{
+            "name":{"type":"string"},
+            "dob":{"type":"string"},
+            "nid_number":{"type":"string"}
+        },
+        "required":["name","dob","nid_number"]
+    }
+    config = {"response_mime_type":"application/json","response_schema":schema}
+
+    if not uploaded:
+        raise HTTPException(status_code=503, detail="OCR file upload failed")
+
+    prompt = (
+        "Extract ONLY JSON fields from this Bangladesh NID: name (as printed in English if present), "
+        "dob (date of birth), nid_number (digits only). No extra keys."
+    )
+    try:
+        resp = await client.aio.models.generate_content(model=GEMINI_MODEL, contents=[prompt, uploaded], config=config)
+        data = json.loads(getattr(resp, "text", "{}"))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"OCR error: {e}")
+
+    name = (data.get("name") or "").strip()
+    dob_raw = (data.get("dob") or "").strip()
+    nid_raw = (data.get("nid_number") or "").strip()
+    nid_digits = "".join(ch for ch in nid_raw if ch.isdigit())
+
+    # Normalize DOB to ISO
+    def to_iso(s: str) -> str:
+        for fmt in ("%d %b %Y","%d-%m-%Y","%Y-%m-%d","%d/%m/%Y","%d %B %Y"):
+            try:
+                return datetime.strptime(s, fmt).date().isoformat()
+            except Exception:
+                continue
+        return ""
+    dob_iso = to_iso(dob_raw)
+    if not (name and dob_iso and nid_digits):
+        raise HTTPException(status_code=422, detail="Could not reliably read NID fields")
+
+    age = compute_age_from_iso(dob_iso)
+    return {"name": name, "dob": dob_iso, "nid_number": nid_digits, "age": age}
+
+# Login with NID photo + password
+@api_router.post("/auth/login-nid", response_model=Token)
+async def login_nid(payload: NIDLoginRequest, request: Request):
+    ocr = await ocr_nid(NIDOcrRequest(image_base64=payload.image_base64), request)  # returns dict
+    nid = ocr["nid_number"]  # dict key, not attribute
+    db = request.app.state.db
+    user = await db.users.find_one({"nid_number": nid}, {"_id": 0})
+    if not user or not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Incorrect NID or password")
+    token = create_access_token({"sub": user["name"]}, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    return {"access_token": token, "token_type": "bearer"}
 
 # -----------------------------------------------------------------------------
 # Doctors Directory (PUBLIC)
@@ -611,7 +738,7 @@ async def analyze_image(
     except Exception:
         pass
 
-    # Ask for structured JSON that matches Summary/Doctor pages
+    # Ask for structured JSON that matches UI
     schema = {
         "type": "object",
         "properties": {
@@ -646,7 +773,7 @@ async def analyze_image(
         except Exception as e:
             ai_raw = f"Error generating analysis: {e}"
 
-    # Build analysis from image JSON first
+    # Build analysis from image first
     image_analysis = normalize_analysis(parsed or {})
     analysis = conv.get("analysis") or {}
 
@@ -673,7 +800,7 @@ async def analyze_image(
     if not analysis.get("doctor_notes"):
         analysis["doctor_notes"] = hist.get("doctor_notes") or ""
 
-    conv["analysis"] = analysis  # persist structured results
+    conv["analysis"] = analysis
 
     # Messages: show image and brief acknowledgment to patient
     user_msg = Message(
@@ -692,7 +819,6 @@ async def analyze_image(
     conv.setdefault("messages", []).append(user_msg.model_dump())
     conv["messages"].append(assistant_msg.model_dump())
 
-    # Optional status push (you keep this false)
     if AUTO_FINALIZE_ON_IMAGE:
         conv["status"] = "sent_to_doctor"
 
@@ -807,7 +933,7 @@ async def doctor_conversations(request: Request, search: Optional[str] = None, c
     db = request.app.state.db
     query = {
         "assigned_doctor": current_user["name"],
-        "status": {"$in": ["sent_to_doctor", "reviewed"]}  # Only show finalized to doctors
+        "status": {"$in": ["sent_to_doctor", "reviewed"]}
     }
     if search:
         query["patient_name"] = {"$regex": search, "$options": "i"}
@@ -873,20 +999,16 @@ auth_router = APIRouter(prefix="/api/auth", tags=["auth"])
 async def doctor_login(payload: DoctorLoginRequest = Body(...)):
     if not DOCTOR_AUTH_PATH.exists():
         raise HTTPException(status_code=500, detail="doctor_auth.json missing")
-
     try:
         allowed = json.loads(DOCTOR_AUTH_PATH.read_text())
     except Exception:
         raise HTTPException(status_code=500, detail="Failed to read doctor_auth.json")
-
     match = next((u for u in allowed if u.get("name") == payload.name), None)
     if not match or match.get("password") != payload.password:
         raise HTTPException(status_code=401, detail="Invalid credentials")
-
-    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     token = create_access_token(
         data={"sub": payload.name, "role": "doctor"},
-        expires_delta=access_token_expires,
+        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
     )
     return {"access_token": token, "token_type": "bearer"}
 

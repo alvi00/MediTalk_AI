@@ -8,7 +8,7 @@ import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
-import { Activity } from 'lucide-react';
+import { Activity, Camera } from 'lucide-react';
 import { toast } from 'sonner';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -16,184 +16,296 @@ const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 export default function AuthPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { login, register } = useAuth();
-  const [loading, setLoading] = useState(false);
-
+  const { login } = useAuth(); // keep for manual fallback if needed
   const params = new URLSearchParams(location.search);
   const next = params.get('next') || '/chat-dashboard';
 
-  const [loginData, setLoginData] = useState({ name: '', password: '' });
-  const [registerData, setRegisterData] = useState({ name: '', password: '', gender: '', age: '' });
-
-  // NEW: Doctor selection state
+  // Sign up state
+  const [registerData, setRegisterData] = useState({
+    name: '',
+    password: '',
+    gender: '',
+    age: '',
+    preferred_doctor: '',
+  });
+  const [registerNid, setRegisterNid] = useState({
+    image: '',
+    nid_number: '',
+    dob: '',
+    age: 0,
+  });
   const [doctors, setDoctors] = useState([]);
-  const [preferredDoctor, setPreferredDoctor] = useState('');
+  const [loading, setLoading] = useState(false);
 
-  // Load doctors from backend (file-backed via doctor_auth.json)
+  // Login state
+  const [loginMode, setLoginMode] = useState('nid');
+  const [loginData, setLoginData] = useState({
+    name: '',
+    password: '',
+  });
+  const [loginNidImage, setLoginNidImage] = useState('');
+
   useEffect(() => {
-    let active = true;
-    axios
-      .get(`${API}/doctors`)
-      .then(({ data }) => {
-        if (!active) return;
-        setDoctors(Array.isArray(data?.doctors) ? data.doctors : []);
-      })
-      .catch(() => setDoctors([]));
-    return () => {
-      active = false;
+    const loadDoctors = async () => {
+      try {
+        const { data } = await axios.get(`${API}/doctors`);
+        setDoctors(data?.doctors || []);
+      } catch (e) {
+        // Non-fatal
+      }
     };
+    loadDoctors();
   }, []);
 
-  const doLogin = async (e) => {
-    e.preventDefault();
-    if (!loginData.name || !loginData.password) {
-      toast.error('Please fill in all fields');
-      return;
-    }
-    setLoading(true);
+  const toBase64 = (file) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+
+  // Camera handlers
+  const handleNidCaptureForRegister = async (file) => {
     try {
-      await login(loginData.name, loginData.password);
-      toast.success('Logged in successfully');
-      navigate(next, { replace: true });
-    } catch {
-      toast.error('Login failed');
+      setLoading(true);
+      const dataUrl = await toBase64(file);
+      const { data } = await axios.post(`${API}/auth/ocr-nid`, { image_base64: dataUrl });
+      // Prefill name and age; keep NID and DOB hidden but included on submit
+      setRegisterData((d) => ({ ...d, name: data.name, age: String(data.age) }));
+      setRegisterNid({ image: dataUrl, nid_number: data.nid_number, dob: data.dob, age: data.age });
+      toast.success('NID scanned. Name and age filled.');
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Failed to read NID');
     } finally {
       setLoading(false);
     }
   };
 
-  const doRegister = async (e) => {
-    e.preventDefault();
-    if (!registerData.name || !registerData.password || !registerData.gender || !registerData.age) {
-      toast.error('Please fill in all fields');
-      return;
-    }
-    if (!preferredDoctor) {
-      toast.error('Please select a doctor');
-      return;
-    }
-    setLoading(true);
+  const handleNidCaptureForLogin = async (file) => {
     try {
-      // Ensure AuthContext.register forwards preferred_doctor in the request body
-      // Example in AuthContext: axios.post('/api/auth/register', { name, password, gender, age, preferred_doctor })
-      await register(
-        registerData.name,
-        registerData.password,
-        registerData.gender,
-        registerData.age,
-        preferredDoctor // NEW: pass doctor choice
-      );
-      toast.success('Account created');
-      navigate(next, { replace: true });
+      const dataUrl = await toBase64(file);
+      setLoginNidImage(dataUrl);
+      toast.success('NID ready for login');
     } catch {
-      toast.error('Registration failed');
+      toast.error('Failed to capture NID image');
+    }
+  };
+
+  // Submit handlers
+  const handleRegister = async (e) => {
+    e.preventDefault();
+    if (!registerNid.nid_number || !registerNid.dob) {
+      toast.error('Please scan your NID first.');
+      return;
+    }
+    if (!registerData.password) {
+      toast.error('Please set a password.');
+      return;
+    }
+    try {
+      setLoading(true);
+      // Send server-trusted age/dob/nid; name can be edited by user if OCR needed correction
+      const payload = {
+        name: registerData.name,
+        password: registerData.password,
+        gender: registerData.gender || undefined,
+        age: Number(registerNid.age) || undefined,
+        dob: registerNid.dob,
+        nid_number: registerNid.nid_number,
+        preferred_doctor: registerData.preferred_doctor || undefined,
+      };
+      const { data } = await axios.post(`${API}/auth/register`, payload);
+      localStorage.setItem('token', data?.access_token);
+      navigate(next, { replace: true });
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Sign up failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLoginNid = async (e) => {
+    e.preventDefault();
+    if (!loginNidImage) {
+      toast.error('Please scan your NID to login.');
+      return;
+    }
+    if (!loginData.password) {
+      toast.error('Enter your password.');
+      return;
+    }
+    try {
+      setLoading(true);
+ const { data } = await axios.post(`${API}/auth/login-nid`, { image_base64: loginNidImage, password: loginData.password });
+ localStorage.setItem('token', data?.access_token);
+ await login(data?.access_token);   // tell context
+ navigate(next, { replace: true });
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'NID login failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLoginManual = async (e) => {
+    e.preventDefault();
+    if (!loginData.name || !loginData.password) {
+      toast.error('Enter name and password.');
+      return;
+    }
+    try {
+      setLoading(true);
+ const { data } = await axios.post(`${API}/auth/login`, { name: loginData.name, password: loginData.password });
+ localStorage.setItem('token', data?.access_token);
+ await login(data?.access_token);   // tell context
+ navigate(next, { replace: true });
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Login failed');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-teal-50 to-cyan-100">
-      <header className="w-full border-b bg-white/70 backdrop-blur">
-        <div className="max-w-5xl mx-auto px-6 py-4 flex items-center gap-3">
-          <div className="w-10 h-10 bg-gradient-to-br from-teal-600 to-cyan-600 rounded-xl flex items-center justify-center">
-            <Activity className="w-6 h-6 text-white" />
-          </div>
-          <h1 className="text-2xl font-bold text-teal-900">MediTalk AI</h1>
-        </div>
-      </header>
+    <div className="min-h-screen flex items-center justify-center px-4">
+      <Card className="w-full max-w-md">
+        <CardHeader className="text-center">
+          <CardTitle className="flex items-center justify-center gap-2">
+            <Activity className="h-5 w-5 text-teal-600" />
+            MediTalk
+          </CardTitle>
+          <CardDescription>Login or create an account to continue</CardDescription>
+        </CardHeader>
 
-      <main className="max-w-md mx-auto px-6 py-12">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-center">Welcome</CardTitle>
-            <CardDescription className="text-center">
-              Login or create an account to continue
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <Tabs defaultValue="login" className="w-full">
-              <TabsList className="grid w-full grid-cols-2">
-                <TabsTrigger value="login">Login</TabsTrigger>
-                <TabsTrigger value="register">Sign up</TabsTrigger>
-              </TabsList>
+        <CardContent>
+          <Tabs defaultValue="login" className="w-full">
+            <TabsList className="grid grid-cols-2 mb-4">
+              <TabsTrigger value="login">Login</TabsTrigger>
+              <TabsTrigger value="signup">Sign up</TabsTrigger>
+            </TabsList>
 
-              <TabsContent value="login">
-                <form onSubmit={doLogin} className="space-y-4 mt-4">
+            {/* LOGIN TAB */}
+            <TabsContent value="login">
+              <div className="mb-3 flex items-center justify-between">
+                <span className="text-sm text-gray-600">Login method:</span>
+                <div className="flex gap-2">
+                  <Button
+                    variant={loginMode === 'nid' ? 'default' : 'outline'}
+                    size="sm"
+                    onClick={() => setLoginMode('nid')}
+                  >
+                    NID + Password
+                  </Button>
+                  <Button
+                    variant={loginMode === 'manual' ? 'default' : 'outline'}
+                    size="sm"
+                    onClick={() => setLoginMode('manual')}
+                  >
+                    Name + Password
+                  </Button>
+                </div>
+              </div>
+
+              {loginMode === 'nid' ? (
+                <form onSubmit={handleLoginNid} className="space-y-4">
                   <div>
-                    <Label htmlFor="login-name">Name</Label>
+                    <Label>NID photo</Label>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={(e) => e.target.files?.[0] && handleNidCaptureForLogin(e.target.files[0])}
+                      />
+                      <Camera className="h-5 w-5 text-gray-500" />
+                    </div>
+                    <p className="text-xs text-gray-500 mt-1">Use your phone camera; ensure the NID is well lit and in frame.</p>
+                  </div>
+
+                  <div>
+                    <Label>Password</Label>
                     <Input
-                      id="login-name"
+                      type="password"
+                      value={loginData.password}
+                      onChange={(e) => setLoginData((d) => ({ ...d, password: e.target.value }))}
+                      placeholder="Enter your password"
+                    />
+                  </div>
+
+                  <Button type="submit" className="w-full" disabled={loading}>
+                    {loading ? 'Logging in...' : 'Login'}
+                  </Button>
+                </form>
+              ) : (
+                <form onSubmit={handleLoginManual} className="space-y-4">
+                  <div>
+                    <Label>Name</Label>
+                    <Input
                       value={loginData.name}
-                      onChange={(e) => setLoginData({ ...loginData, name: e.target.value })}
+                      onChange={(e) => setLoginData((d) => ({ ...d, name: e.target.value }))}
                       placeholder="Enter your name"
-                      required
                     />
                   </div>
                   <div>
-                    <Label htmlFor="login-password">Password</Label>
+                    <Label>Password</Label>
                     <Input
-                      id="login-password"
                       type="password"
                       value={loginData.password}
-                      onChange={(e) => setLoginData({ ...loginData, password: e.target.value })}
+                      onChange={(e) => setLoginData((d) => ({ ...d, password: e.target.value }))}
                       placeholder="Enter your password"
-                      required
-                      autoComplete="current-password"
                     />
                   </div>
                   <Button type="submit" className="w-full" disabled={loading}>
                     {loading ? 'Logging in...' : 'Login'}
                   </Button>
                 </form>
-              </TabsContent>
+              )}
+            </TabsContent>
 
-              <TabsContent value="register">
-                <form onSubmit={doRegister} className="space-y-4 mt-4">
-                  <div>
-                    <Label htmlFor="reg-name">Name</Label>
+            {/* SIGN UP TAB */}
+            <TabsContent value="signup">
+              <form onSubmit={handleRegister} className="space-y-4">
+                <div>
+                  <Label>NID photo</Label>
+                  <div className="flex items-center gap-2">
                     <Input
-                      id="reg-name"
-                      value={registerData.name}
-                      onChange={(e) => setRegisterData({ ...registerData, name: e.target.value })}
-                      placeholder="Choose a username"
-                      required
-                      autoComplete="username"
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={(e) => e.target.files?.[0] && handleNidCaptureForRegister(e.target.files[0])}
                     />
+                    <Camera className="h-5 w-5 text-gray-500" />
                   </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Scan your NID to auto-fill name and age. You can edit the name if OCR needs correction.
+                  </p>
+                </div>
+
+                <div>
+                  <Label>Name</Label>
+                  <Input
+                    value={registerData.name}
+                    onChange={(e) => setRegisterData((d) => ({ ...d, name: e.target.value }))}
+                    placeholder="Full name"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <Label htmlFor="reg-password">Password</Label>
+                    <Label>Age</Label>
                     <Input
-                      id="reg-password"
-                      type="password"
-                      value={registerData.password}
-                      onChange={(e) => setRegisterData({ ...registerData, password: e.target.value })}
-                      placeholder="Create a password"
-                      required
-                      autoComplete="new-password"
-                    />
-                  </div>
-                  <div>
-                    <Label htmlFor="reg-age">Age</Label>
-                    <Input
-                      id="reg-age"
-                      type="number"
                       value={registerData.age}
-                      onChange={(e) => setRegisterData({ ...registerData, age: e.target.value })}
-                      placeholder="Your age"
-                      min="1"
-                      max="120"
-                      required
+                      onChange={(e) => setRegisterData((d) => ({ ...d, age: e.target.value }))}
+                      placeholder="Auto-filled"
                     />
                   </div>
                   <div>
-                    <Label htmlFor="reg-gender">Gender</Label>
+                    <Label>Gender</Label>
                     <select
-                      id="reg-gender"
-                      className="w-full border rounded-md p-2"
+                      className="w-full border rounded px-3 py-2"
                       value={registerData.gender}
-                      onChange={(e) => setRegisterData({ ...registerData, gender: e.target.value })}
-                      required
+                      onChange={(e) => setRegisterData((d) => ({ ...d, gender: e.target.value }))}
                     >
                       <option value="">Select gender</option>
                       <option value="male">Male</option>
@@ -201,35 +313,44 @@ export default function AuthPage() {
                       <option value="other">Other</option>
                     </select>
                   </div>
+                </div>
 
-                  {/* NEW: Doctor selector populated from /api/doctors */}
-                  <div>
-                    <Label htmlFor="reg-doctor">Choose Doctor</Label>
-                    <select
-                      id="reg-doctor"
-                      className="w-full border rounded-md p-2"
-                      value={preferredDoctor}
-                      onChange={(e) => setPreferredDoctor(e.target.value)}
-                      required
-                    >
-                      <option value="">Select a doctor</option>
-                      {doctors.map((d) => (
-                        <option key={d.name} value={d.name}>
-                          {d.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                <div>
+                  <Label>Password</Label>
+                  <Input
+                    type="password"
+                    value={registerData.password}
+                    onChange={(e) => setRegisterData((d) => ({ ...d, password: e.target.value }))}
+                    placeholder="Create a password"
+                  />
+                </div>
 
-                  <Button type="submit" className="w-full" disabled={loading}>
-                    {loading ? 'Creating...' : 'Create account'}
-                  </Button>
-                </form>
-              </TabsContent>
-            </Tabs>
-          </CardContent>
-        </Card>
-      </main>
+                <div>
+                  <Label>Choose Doctor</Label>
+                  <select
+                    className="w-full border rounded px-3 py-2"
+                    value={registerData.preferred_doctor}
+                    onChange={(e) => setRegisterData((d) => ({ ...d, preferred_doctor: e.target.value }))}
+                  >
+                    <option value="">Select a doctor</option>
+                    {doctors.map((d) => (
+                      <option key={d.name} value={d.name}>{d.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Hidden fields retained for request payload (for clarity, not visible) */}
+                <input type="hidden" value={registerNid.nid_number || ''} readOnly />
+                <input type="hidden" value={registerNid.dob || ''} readOnly />
+
+                <Button type="submit" className="w-full" disabled={loading}>
+                  {loading ? 'Creating account...' : 'Create account'}
+                </Button>
+              </form>
+            </TabsContent>
+          </Tabs>
+        </CardContent>
+      </Card>
     </div>
   );
 }
