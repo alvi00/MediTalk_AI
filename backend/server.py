@@ -815,7 +815,7 @@ async def analyze_image(
         timestamp=datetime.now(timezone.utc).isoformat(),
         image_url=image_data_url,
     )
-    safe_text = "Thanks—your document has been reviewed; your care team will follow up if anything needs attention."
+    safe_text = "ধন্যবাদ—আপনার ডকুমেন্টটি পর্যালোচনা করা হয়েছে; কোনও বিষয়ে মনোযোগ দেওয়ার প্রয়োজন হলে আপনার কেয়ার টিম ফলোআপ করবে।"
     assistant_msg = Message(
         role="assistant",
         content=safe_text,
