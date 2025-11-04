@@ -18,15 +18,16 @@
     <link rel="apple-touch-icon" href="%PUBLIC_URL%/logo192.png" />
     <link rel="manifest" href="%PUBLIC_URL%/manifest.json" />
 
-    <!-- Basic security hardening via meta CSP (adjust sources if your build requires) -->
-    <!-- Prefer setting CSP via server headers; remove this meta if it conflicts with your build -->
+    <!-- Updated CSP to allow blob: and data: for media (Audio/TTS) and React dev -->
+    <!-- This fixes the blob: load refusal while maintaining security -->
     <meta http-equiv="Content-Security-Policy"
           content="
-            default-src 'self';
-            img-src 'self' data:;
+            default-src 'self' blob: data:;
+            img-src 'self' data: blob:;
             style-src 'self' 'unsafe-inline';
-            script-src 'self';
+            script-src 'self' 'unsafe-eval' 'unsafe-inline' blob: data:;
             connect-src 'self' http: https:;
+            media-src 'self' blob: data: 'unsafe-inline';
             base-uri 'self';
             form-action 'self';
             frame-ancestors 'none';

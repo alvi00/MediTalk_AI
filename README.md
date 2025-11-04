@@ -117,6 +117,7 @@ GEMINI_MODEL=gemini-2.0-flash
 ### **6. Run Backend**
 ```bash
 cd backend
+.\venv\Scripts\activate
 uvicorn server:app --reload --host 0.0.0.0 --port 8000
 ```
 - Visit `http://localhost:8000/docs` to explore the FastAPI Swagger UI.

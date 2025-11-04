@@ -11,6 +11,7 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta, date
 from typing import List, Optional
 from contextlib import asynccontextmanager
+import io
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Body, Depends, status
@@ -32,6 +33,10 @@ from google import genai
 # Auth
 from passlib.context import CryptContext
 from jose import JWTError, jwt
+
+
+#gtts
+from gtts import gTTS 
 
 # -----------------------------------------------------------------------------
 # Environment / Config
@@ -220,6 +225,12 @@ class NIDOcrResponse(BaseModel):
 class NIDLoginRequest(BaseModel):
     image_base64: str
     password: str
+
+
+#gtts
+class TTSRequest(BaseModel):
+    text: str
+    lang: str = "bn"  # Bengali (Bangla); use "bn-bd" for Bangladesh variant if preferred
 
 # -----------------------------------------------------------------------------
 # Helpers
@@ -674,6 +685,7 @@ async def chat(body: ChatRequest, request: Request, current_user: dict = Depends
         "You are MediTalk AI, a knowledgeable and empathetic medical assistant. "
         "Engage naturally and ask focused medical questions to clarify symptoms and history. "
         "Avoid repeating previous questions and keep a supportive, professional tone."
+        "Respond in plain text only, without asterisks, markdown, or special symbols for emphasis."
     )
     conversation_history = "\n".join([f"{'Patient' if m['role']=='user' else 'AI'}: {m['content']}" for m in conv.get("messages", [])])
     prompt = f"{system_message}\nConversation:\n{conversation_history}\nPatient: {body.message}"
@@ -694,6 +706,32 @@ async def chat(body: ChatRequest, request: Request, current_user: dict = Depends
         {"$set": {"messages": conv["messages"], "updated_at": conv["updated_at"]}},
     )
     return {"success": True, "response": ai_text, "should_end_conversation": False, "message": assistant_msg.model_dump()}
+
+# -----------------------------------------------------------------------------
+# gtts
+# -----------------------------------------------------------------------------
+@api_router.post("/tts")
+async def tts_gtts(request: TTSRequest):
+    try:
+        # Create gTTS instance for Bangla audio
+        tts = gTTS(text=request.text, lang=request.lang, slow=False)  # slow=True for slower speech
+        
+        # Write MP3 to BytesIO for streaming (no disk file)
+        fp = io.BytesIO()
+        tts.write_to_fp(fp)
+        fp.seek(0)  # Reset pointer
+        
+        return StreamingResponse(
+            fp,
+            media_type="audio/mpeg",
+            headers={
+                "Content-Disposition": "inline; filename=response.mp3",
+                "Cache-Control": "no-cache"
+            }
+        )
+    except Exception as e:
+        logging.error(f"gTTS error: {e}")
+        raise HTTPException(status_code=500, detail="gTTS failed—check internet or text length")
 
 # -----------------------------------------------------------------------------
 # Analyze Image

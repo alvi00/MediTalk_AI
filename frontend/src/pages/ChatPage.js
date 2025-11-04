@@ -7,7 +7,6 @@ import { ScrollArea } from '../components/ui/scroll-area';
 import { Card } from '../components/ui/card';
 import { Mic, MicOff, Send, Upload, FileText, Loader2, ArrowLeft } from 'lucide-react';
 import { toast } from 'sonner';
-
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
@@ -22,8 +21,9 @@ export default function ChatPage() {
   const [conversation, setConversation] = useState(null);
   const messagesEndRef = useRef(null);
   const recognitionRef = useRef(null);
-  const synthesisRef = useRef(null);
-
+  const synthesisRef = useRef(window.speechSynthesis);
+  const bnVoiceRef = useRef(null); 
+  const audioActivatedRef = useRef(false);
   // Load conversation
   useEffect(() => {
     loadConversation();
@@ -71,6 +71,26 @@ export default function ChatPage() {
       if (synthesisRef.current) synthesisRef.current.cancel();
     };
   }, []);
+  // Load Bangla voice when available
+  useEffect(() => {
+    const loadVoices = () => {
+      const voices = synthesisRef.current.getVoices();
+      const bnVoice = voices.find(voice => 
+        voice.lang.startsWith('bn') || voice.lang === 'bn-BD'  // Bengali/Bangla
+      );
+      bnVoiceRef.current = bnVoice || null;
+      console.log('Bangla voice loaded:', bnVoiceRef.current ? bnVoice.name : 'None available');
+    };
+
+    // Load initially and on change (async)
+    loadVoices();
+    synthesisRef.current.onvoiceschanged = loadVoices;
+
+    // Cleanup
+    return () => {
+      synthesisRef.current.onvoiceschanged = null;
+    };
+  }, []);
 
   const loadConversation = async () => {
     try {
@@ -83,12 +103,48 @@ export default function ChatPage() {
     }
   };
 
-  const startListening = () => {
-    if (recognitionRef.current && !isListening) {
-      setIsListening(true);
-      recognitionRef.current.start();
+  const unlockAudio = async () => {
+  try {
+    // Resume AudioContext
+    if (window.AudioContext || window.webkitAudioContext) {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      if (ctx.state === 'suspended') await ctx.resume();
     }
-  };
+
+    // Create and play short beep instead of silent (browsers detect silent as suspicious)
+    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const oscillator = audioContext.createOscillator();
+    const gainNode = audioContext.createGain();
+    oscillator.connect(gainNode);
+    gainNode.connect(audioContext.destination);
+    oscillator.frequency.value = 800; // High pitch beep
+    gainNode.gain.setValueAtTime(0.1, audioContext.currentTime);
+    gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.1);
+    oscillator.start(audioContext.currentTime);
+    oscillator.stop(audioContext.currentTime + 0.1);
+
+    audioActivatedRef.current = true;
+    toast.success('Voice enabled!');
+  } catch (e) {
+    console.error('Unlock error:', e);
+    toast.error(`Enable voice failed: ${e.message || e.name}. Try clicking Send again.`);
+  }
+};
+
+
+
+  const startListening = () => {
+  if (recognitionRef.current && !isListening) {
+    setIsListening(true);
+    recognitionRef.current.start();
+    
+    // Unlock audio when user starts listening
+    if (!audioActivatedRef.current) {
+      unlockAudio();
+    }
+  }
+};
+
 
   const stopListening = () => {
     if (recognitionRef.current && isListening) {
@@ -97,20 +153,51 @@ export default function ChatPage() {
     }
   };
 
-  const speak = (text) => {
-    if (synthesisRef.current && voiceEnabled) {
-      synthesisRef.current.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 0.9;
-      utterance.pitch = 1;
-      utterance.volume = 1;
-      synthesisRef.current.speak(utterance);
+// Always use server TTS
+const speak = async (text) => {
+  if (!voiceEnabled) return;
+
+  try {
+    const response = await fetch(`${API}/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, lang: 'bn' })
+    });
+
+    if (!response.ok) throw new Error(`gTTS failed: ${response.status}`);
+
+    const audioBlob = await response.blob();
+    console.log('TTS blob size (bytes):', audioBlob.size); // Keep for debugging
+    if (audioBlob.size < 50000) {
+      console.warn('Small TTS blob—likely silent/short audio');
+      toast.warning('Short audio generated; check text length');
     }
-  };
+    const audioUrl = URL.createObjectURL(audioBlob);
+    const audio = new Audio(audioUrl);
+    audio.volume = 1;
+    audio.playbackRate = 1.5; // Speed up: 1.0=normal, 1.2=faster, 1.5=very fast
+    await audio.play().catch(e => {
+      console.error('Audio play failed:', e.name, e.message);
+      toast.error(`Playback blocked: ${e.name}. Focus tab & retry.`);
+    });
+    audio.onended = () => {
+      console.log('TTS audio ended successfully');
+      URL.revokeObjectURL(audioUrl);
+    };
+  } catch (error) {
+    console.error('gTTS error:', error);
+    toast.error('Bangla speech unavailable—check connection');
+  }
+};
+
+
 
 const sendMessage = async () => {
   if (!inputMessage.trim()) return;
 
+  if (!audioActivatedRef.current) {
+    await unlockAudio();
+  }
   const userMessage = {
     role: 'user',
     content: inputMessage,
@@ -129,7 +216,10 @@ const sendMessage = async () => {
 
     const aiMessage = response.data.message;
     setMessages((prev) => [...prev, aiMessage]);
-    speak(aiMessage.content);
+     // Auto-speak if audio is unlocked
+    if (audioActivatedRef.current) {
+      speak(aiMessage.content);
+    }
 
     // ✅ Auto-finalize if backend signals end
     if (response.data.should_end_conversation) {

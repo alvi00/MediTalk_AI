@@ -93,79 +93,111 @@ export default function AuthPage() {
   };
 
   // Submit handlers
-  const handleRegister = async (e) => {
-    e.preventDefault();
-    if (!registerNid.nid_number || !registerNid.dob) {
-      toast.error('Please scan your NID first.');
-      return;
+// Submit handlers
+const handleRegister = async (e) => {
+  e.preventDefault();
+  if (!registerNid.nid_number || !registerNid.dob) {
+    toast.error('Please scan your NID first.');
+    return;
+  }
+  if (!registerData.password) {
+    toast.error('Please set a password.');
+    return;
+  }
+  try {
+    setLoading(true);
+    // Send server-trusted age/dob/nid; name can be edited by user if OCR needed correction
+    const payload = {
+      name: registerData.name,
+      password: registerData.password,
+      gender: registerData.gender || undefined,
+      age: Number(registerNid.age) || undefined,
+      dob: registerNid.dob,
+      nid_number: registerNid.nid_number,
+      preferred_doctor: registerData.preferred_doctor || undefined,
+    };
+    const { data } = await axios.post(`${API}/auth/register`, payload);
+    localStorage.setItem('token', data?.access_token);
+    toast.success('Account created successfully! Welcome to MediTalk AI.'); // NEW: Success feedback
+    navigate(next, { replace: true });
+  } catch (err) {
+    console.error('Register error:', err);
+    if (err.response?.status === 409) { // Duplicate NID/email
+      toast.error('Account already exists with this NID. Try logging in.');
+    } else if (err.response?.status >= 500) {
+      toast.error('Server error—please try again later.');
+    } else {
+      toast.error(err?.response?.data?.detail || 'Sign up failed. Check your details.');
     }
-    if (!registerData.password) {
-      toast.error('Please set a password.');
-      return;
-    }
-    try {
-      setLoading(true);
-      // Send server-trusted age/dob/nid; name can be edited by user if OCR needed correction
-      const payload = {
-        name: registerData.name,
-        password: registerData.password,
-        gender: registerData.gender || undefined,
-        age: Number(registerNid.age) || undefined,
-        dob: registerNid.dob,
-        nid_number: registerNid.nid_number,
-        preferred_doctor: registerData.preferred_doctor || undefined,
-      };
-      const { data } = await axios.post(`${API}/auth/register`, payload);
-      localStorage.setItem('token', data?.access_token);
-      navigate(next, { replace: true });
-    } catch (err) {
-      toast.error(err?.response?.data?.detail || 'Sign up failed');
-    } finally {
-      setLoading(false);
-    }
-  };
+  } finally {
+    setLoading(false);
+  }
+};
 
-  const handleLoginNid = async (e) => {
-    e.preventDefault();
-    if (!loginNidImage) {
-      toast.error('Please scan your NID to login.');
-      return;
+const handleLoginNid = async (e) => {
+  e.preventDefault();
+  if (!loginNidImage) {
+    toast.error('Please scan your NID to login.');
+    return;
+  }
+  if (!loginData.password) {
+    toast.error('Enter your password.');
+    return;
+  }
+  try {
+    setLoading(true);
+    const { data } = await axios.post(`${API}/auth/login-nid`, {
+      image_base64: loginNidImage,
+      password: loginData.password
+    });
+    localStorage.setItem('token', data?.access_token);
+    await login(data?.access_token); // Tell context
+    toast.success('Logged in with NID!'); // NEW: Success feedback
+    navigate(next, { replace: true });
+  } catch (err) {
+    console.error('NID login error:', err);
+    if (err.response?.status === 401) {
+      toast.error('Invalid NID or password.');
+    } else if (err.response?.status >= 500) {
+      toast.error('Login service unavailable—try manual login.');
+    } else {
+      toast.error(err?.response?.data?.detail || 'NID login failed.');
     }
-    if (!loginData.password) {
-      toast.error('Enter your password.');
-      return;
-    }
-    try {
-      setLoading(true);
- const { data } = await axios.post(`${API}/auth/login-nid`, { image_base64: loginNidImage, password: loginData.password });
- localStorage.setItem('token', data?.access_token);
- await login(data?.access_token);   // tell context
- navigate(next, { replace: true });
-    } catch (err) {
-      toast.error(err?.response?.data?.detail || 'NID login failed');
-    } finally {
-      setLoading(false);
-    }
-  };
+  } finally {
+    setLoading(false);
+  }
+};
 
-  const handleLoginManual = async (e) => {
-    e.preventDefault();
-    if (!loginData.name || !loginData.password) {
-      toast.error('Enter name and password.');
-      return;
+const handleLoginManual = async (e) => {
+  e.preventDefault();
+  if (!loginData.name || !loginData.password) {
+    toast.error('Enter name and password.');
+    return;
+  }
+  try {
+    setLoading(true);
+    const { data } = await axios.post(`${API}/auth/login`, {
+      name: loginData.name,
+      password: loginData.password
+    });
+    localStorage.setItem('token', data?.access_token);
+    await login(data?.access_token); // Tell context
+    toast.success('Logged in successfully!'); // NEW: Success feedback
+    navigate(next, { replace: true });
+  } catch (err) {
+    console.error('Manual login error:', err);
+    if (err.response?.status === 401) {
+      toast.error('Invalid name or password.');
+    } else if (err.response?.status >= 500) {
+      toast.error('Login service unavailable.');
+    } else {
+      toast.error(err?.response?.data?.detail || 'Login failed.');
     }
-    try {
-      setLoading(true);
- const { data } = await axios.post(`${API}/auth/login`, { name: loginData.name, password: loginData.password });
- localStorage.setItem('token', data?.access_token);
- await login(data?.access_token);   // tell context
- navigate(next, { replace: true });
-    } catch (err) {
-      toast.error(err?.response?.data?.detail || 'Login failed');
-    } finally {
-      setLoading(false);
-    }
-  };
+  } finally {
+    setLoading(false);
+  }
+};
+
 
   return (
     <div className="min-h-screen flex items-center justify-center px-4">
